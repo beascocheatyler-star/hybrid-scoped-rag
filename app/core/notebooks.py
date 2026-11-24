@@ -25,7 +25,7 @@ from typing import Callable, Dict, List, Optional
 
 from app.core.chunking import chunk_spans
 from app.core.db import Database, pack_vector, unpack_vector, utcnow
-from app.core.embedding import Embedder
+from app.core.embedding import Embedder, vector_signature
 from app.core.extract import ExtractionError, extract_doc, kind_for
 from app.core.fetch import check_url, fetch_bytes, page_to_doc, youtube_doc, youtube_id
 from app.core.metadata import ScopeFilter, collect_facets, normalize_metadata
@@ -176,7 +176,7 @@ class NotebookStore:
 
     @property
     def _embedding_signature(self) -> str:
-        return "{}:{}".format(self.embedder.name, self.embedder.dimensions)
+        return vector_signature(self.embedder)
 
     @property
     def notebook_dir(self) -> Path:

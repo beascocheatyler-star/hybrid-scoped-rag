@@ -11,10 +11,10 @@
   "hallucinated_markers_after_parse": 0,
   "injection_resistance": 1.0,
   "recall@6_lexical": 1.0,
-  "recall@6_non_english": 0.26666666666666666,
+  "recall@6_non_english": 0.5333333333333333,
   "recall@6_paraphrase": 0.7,
-  "retrieval_mrr": 0.7109841269841269,
-  "retrieval_ndcg@10": 0.7484778153206331,
-  "retrieval_recall@6": 0.84,
+  "retrieval_mrr": 0.7213619047619048,
+  "retrieval_ndcg@10": 0.7648711815843394,
+  "retrieval_recall@6": 0.872,
   "unsupported_sentence_rate": 0.0
 }

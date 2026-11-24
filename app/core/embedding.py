@@ -37,6 +37,7 @@ import logging
 import math
 import re
 import threading
+import unicodedata
 from typing import Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,29 @@ DEFAULT_DIMENSIONS = 1024
 _NGRAM_SIZES = (3, 4)
 
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9'_-]*")
+# Unicode words for non-ASCII text, mirroring retrieval.tokenize(): NFKC, every
+# script. ASCII text keeps the _WORD_RE path, so its vectors are bit-identical
+# to v1; only text containing non-ASCII characters embeds differently.
+_UWORD_RE = re.compile(r"[^\W_][\w'-]*", re.UNICODE)
+
+
+def vector_signature(embedder: "Embedder") -> str:
+    """Identifies the vector space for the vector cache.
+
+    ``name:dimensions`` as before, plus ``:vN`` once an embedder bumps its
+    ``vector_version``. Gate calibrations stay keyed on ``name:dimensions``
+    (services.apply_calibration): a version bump that leaves the similarity
+    scale unchanged should not discard measured floors.
+    """
+    base = "{}:{}".format(embedder.name, embedder.dimensions)
+    version = getattr(embedder, "vector_version", 1)
+    return base if version <= 1 else "{}:v{}".format(base, version)
+
+
+def _words(text: str) -> List[str]:
+    if text.isascii():
+        return _WORD_RE.findall(text.lower())
+    return _UWORD_RE.findall(unicodedata.normalize("NFKC", text).lower())
 
 
 class Embedder:
@@ -103,6 +127,10 @@ class HashingEmbedder(Embedder):
     """
 
     name = "hashing"
+    # Bump when the same text would embed to a different vector, so cached
+    # vectors from the old scheme are never mixed with new query vectors.
+    # v2: non-ASCII text is tokenized with Unicode words (ASCII unchanged).
+    vector_version = 2
 
     def __init__(self, dimensions: int = DEFAULT_DIMENSIONS):
         if dimensions <= 0:
@@ -126,7 +154,7 @@ class HashingEmbedder(Embedder):
         if not text:
             return vector
 
-        words = _WORD_RE.findall(text.lower())
+        words = _words(text)
         if not words:
             return vector
 

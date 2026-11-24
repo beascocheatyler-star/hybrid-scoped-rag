@@ -828,8 +828,10 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=400, detail="quiz types must be among {}".format(QUIZ_TYPES))
         if body.source_ids is not None:
             known = {x.id for x in store.list_sources() if x.status == "ready"}
+            if not body.source_ids:
+                raise HTTPException(status_code=400, detail="Select at least one source.")
             bad = [x for x in body.source_ids if x not in known]
-            if bad or not body.source_ids:
+            if bad:
                 raise HTTPException(status_code=400, detail="Unknown or unready source ids: {}".format(bad))
         title = body.title or {"report": "Report", "data_table": "Data table", "mind_map": "Mind map",
                                "flashcards": "Flashcards", "quiz": "Quiz"}[body.type]

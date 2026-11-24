@@ -577,7 +577,7 @@ class HybridIndex:
                 return []
 
             effective_scope = scope
-            if effective_scope is None and doc_ids:
+            if effective_scope is None and doc_ids is not None:
                 effective_scope = ScopeFilter.parse(doc_ids=doc_ids)
 
             if effective_scope is None or effective_scope.is_empty:

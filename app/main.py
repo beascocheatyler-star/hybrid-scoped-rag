@@ -84,8 +84,12 @@ async def _invalid_filter_handler(_request, exc: InvalidFilterError):
 def _parse_scope(
     raw_scope, doc_ids: Optional[List[str]]
 ) -> Optional[ScopeFilter]:
-    """Build a ScopeFilter, turning a bad filter into a 400 rather than a 500."""
-    if not raw_scope and not doc_ids:
+    """Build a ScopeFilter, turning a bad filter into a 400 rather than a 500.
+
+    ``doc_ids=None`` means every document; ``doc_ids=[]`` means none selected,
+    which yields an empty scope (EMPTY_SCOPE refusal, no LLM call).
+    """
+    if not raw_scope and doc_ids is None:
         return None
     try:
         return ScopeFilter.parse(raw_scope, doc_ids)

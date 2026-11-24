@@ -250,7 +250,7 @@ class ChatEngine:
                 reason="Empty question.",
             )
 
-        if scope is None and doc_ids:
+        if scope is None and doc_ids is not None:
             scope = ScopeFilter.parse(doc_ids=doc_ids)
 
         plan = self.plan(question, history or [], scope)

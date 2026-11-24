@@ -259,7 +259,9 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
         )
 
     def parse_scope(raw, ids) -> Optional[ScopeFilter]:
-        if not raw and not ids:
+        # ids=None: all sources. ids=[]: nothing selected -> empty scope, which
+        # the gate refuses as EMPTY_SCOPE without an LLM call.
+        if not raw and ids is None:
             return None
         try:
             return ScopeFilter.parse(raw, ids)

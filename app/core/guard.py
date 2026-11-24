@@ -46,10 +46,32 @@ _SMALL_TALK = re.compile(
 
 # Questions about the bot's own remit, which it should answer from its persona
 # and document list rather than from retrieved passages.
+#
+# META skips the relevance gate, so the pattern must match the WHOLE question,
+# not a phrase inside it. An unanchored search let "What do you know about the
+# Super Bowl?" and "How do you work out the Super Bowl point spread?" through to
+# the LLM as META. Only a pure meta question, optionally wrapped in a greeting
+# or politeness word and trailing punctuation, matches; anything with its own
+# subject goes through retrieval and the gate like every other question.
+_META_PREFIX = r"(?:(?:hi|hey|hello|ok(?:ay)?|so|well|um|please)\b[\s,!.]*)*"
+_META_CORE = (
+    r"(?:"
+    r"what\s+(?:else\s+)?(?:can|could|do)\s+you\s+"
+    r"(?:do|answer|cover|help(?:\s+me)?(?:\s+with)?)"
+    r"|how\s+can\s+you\s+help(?:\s+me)?"
+    r"|who\s+are\s+you|what\s+are\s+you"
+    r"|what\s+(?:documents|docs|files|sources|topics|subjects)"
+    r"(?:\s+(?:do\s+you\s+(?:have|know(?:\s+about)?|cover|use)"
+    r"|are\s+(?:you\s+using|loaded|available)"
+    r"|can\s+you\s+(?:answer(?:\s+questions)?\s+(?:on|about)|help\s+with|cover)))?"
+    r"|what\s+do\s+you\s+know"
+    r"|how\s+do\s+you\s+work"
+    r"|what(?:\s+is|'s)\s+your\s+(?:scope|purpose)"
+    r")"
+)
+_META_SUFFIX = r"(?:[\s,]+(?:please|here|exactly|for\s+me|today))?"
 _META_PATTERNS = re.compile(
-    r"\b(what (can|do) you (do|help|answer)|who are you|what are you|"
-    r"what documents|what do you know|what topics|how do you work|"
-    r"what is your (scope|purpose))\b",
+    r"^\s*" + _META_PREFIX + _META_CORE + _META_SUFFIX + r"[\s?!.]*$",
     re.IGNORECASE,
 )
 
@@ -244,7 +266,7 @@ def classify(
             scope_description=scope_description,
         )
 
-    if _META_PATTERNS.search(question):
+    if _META_PATTERNS.match(question):
         return ScopeResult(
             decision=ScopeDecision.META,
             hits=hits[:3],

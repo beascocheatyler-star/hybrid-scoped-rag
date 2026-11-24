@@ -186,6 +186,40 @@ def test_meta_questions_are_allowed(syllabus_store, question):
     assert result.allows_llm
 
 
+@pytest.mark.parametrize(
+    "question",
+    ["what documents do you have?", "Hi, what can you do?", "What topics do you cover?",
+     "How do you work?", "what's your purpose"],
+)
+def test_more_pure_meta_questions_are_allowed(syllabus_store, question):
+    result = decide(syllabus_store, question)
+    assert result.decision == ScopeDecision.META
+    assert result.allows_llm
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What do you know about the Super Bowl?",
+        "How do you work out the Super Bowl point spread?",
+    ],
+)
+def test_meta_phrase_inside_an_off_topic_question_does_not_bypass_the_gate(
+    syllabus_store, question
+):
+    """META skips the relevance gate, so a meta *phrase* embedded in an
+    off-topic question must not make the whole question META."""
+    result = decide(syllabus_store, question)
+    assert result.decision == ScopeDecision.OUT_OF_SCOPE
+    assert not result.allows_llm
+
+
+def test_meta_phrase_inside_an_on_topic_question_goes_through_retrieval(syllabus_store):
+    result = decide(syllabus_store, "What do you know about the final exam?")
+    assert result.decision != ScopeDecision.META
+    assert result.allows_llm
+
+
 def test_question_with_only_stopwords_is_refused(syllabus_store):
     result = decide(syllabus_store, "the and of a")
     assert result.decision == ScopeDecision.OUT_OF_SCOPE

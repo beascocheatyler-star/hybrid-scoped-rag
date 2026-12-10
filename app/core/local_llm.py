@@ -174,32 +174,8 @@ _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _MARKERLIKE = re.compile(r"\[\d{1,3}(?:\s*,\s*\d{1,3})*\]")
 
 
-_DOUBLE = re.compile(r"([bdfglmnprt])\1$")
-
-
-def _stem(t: str) -> str:
-    """A tiny, deterministic English stemmer (enough to match "cancelled" with
-    "cancel", "prices" with "price", "shipping" with "shipped"). Non-ASCII
-    words pass through unchanged."""
-    if t.endswith("'s") or t.endswith("’s"):
-        t = t[:-2]
-    t = t.strip("'’-_")
-    if not t.isascii() or len(t) <= 3:
-        return t
-    if t.endswith("ies") and len(t) > 4:
-        t = t[:-3] + "y"
-    elif t.endswith("es") and len(t) > 4 and t[-3] in "sxz":
-        t = t[:-2]
-    elif t.endswith("s") and not t.endswith("ss") and len(t) > 3:
-        t = t[:-1]
-    if t.endswith("ing") and len(t) > 5:
-        t = t[:-3]
-    elif t.endswith("ed") and len(t) > 4:
-        t = t[:-2]
-    t = _DOUBLE.sub(r"\1", t)
-    if t.endswith("e") and len(t) > 3:
-        t = t[:-1]
-    return t
+from app.core.lexicon import SYNONYMS as _SYNONYMS  # noqa: E402
+from app.core.lexicon import stem as _stem  # noqa: E402
 
 
 def _content_tokens(text: str) -> List[str]:
@@ -227,44 +203,10 @@ had do does did make makes made use uses used know happen happens happened go go
 give gives tell say said allowed able possible let lets held located situated occur occurs
 offered work works""".split())
 
-# A small hand-written thesaurus for words people ask with that documents
-# tend to phrase differently ("who TEACHES this class" -> "Instructor:",
-# "what is it WORTH" -> "Weight: 20%"). A synonym match counts 85% of an exact
-# one. Deterministic and local: no embeddings model, no word lists downloaded.
-_SYNONYM_GROUPS = [
-    "teach teacher instructor professor lecturer taught",
-    "worth weight weigh percent percentage",
-    "cost price fee charge pay",
-    "refund money reimburse",
-    "book textbook material",
-    "build compile",
-    "cheat cheating plagiarism dishonesty misconduct",
-    "test exam quiz midterm",
-    "ship shipping deliver delivery send sent",
-    "parcel package order",
-    "broke broken defect defective damaged faulty",
-    "abroad foreign international",
-    "size exchange",
-    "money currency coin",
-    "change amend amendment",
-    "betray treason",
-    "fail failing pass",
-    "late overdue",
-    "penalty penalize lose deduct deduction",
-    "begin start",
-    "end finish",
-]
 _ATTRIBUTE = frozenset(_stem(w) for w in """penalty penalties penalize penalized fee fees cost
 costs price prices charge charges fine fines rate rates score scores grade grades percentage
 percent limit limits deadline deadlines duration term length salary amount minimum maximum
 weight worth window age long much many often""".split())
-
-_SYNONYMS: Dict[str, frozenset] = {}
-for _g in _SYNONYM_GROUPS:
-    _words = [_stem(w) for w in _g.split()]
-    for _w in _words:
-        _SYNONYMS[_w] = frozenset(_SYNONYMS.get(_w, frozenset()) | (set(_words) - {_w}))
-
 
 _ANSWER_KIND = frozenset("""room building location address place date day time year month
 percentage percent""".split())
@@ -304,6 +246,7 @@ class Candidate:
     score: float = 0.0
     coverage: float = 0.0
     cos: float = 0.0
+    meaning: float = 0.0     # meaning-model (LSA) cosine with the question
     qmatch: List[str] = field(default_factory=list)   # question stems it contains
     head_only: bool = False
     label_hit: bool = False  # "Label: value" whose label names a question word
@@ -467,8 +410,33 @@ def _jaccard(a: Iterable[str], b: Iterable[str]) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+# The notebook's meaning model (app.core.semantic) lends coverage credit for a
+# question word the sentence lacks when the sentence has one of its learned
+# neighbours: words that keep the same company in this notebook. Small
+# notebooks give noisy neighbours, so only close ones count, and for less than
+# a bundled synonym (0.85).
+NEIGHBOUR_SIM = 0.60
+MEANING_WEIGHT = 0.10
+NEIGHBOUR_CREDIT = 0.60
+
+
+def _neighbour_sets(meaning, q: List[str]) -> Dict[str, frozenset]:
+    """Learned neighbours (close ones only) per question stem."""
+    if meaning is None:
+        return {}
+    out = {}
+    for t in q:
+        try:
+            nb = meaning.neighbours(t, n=8, min_sim=NEIGHBOUR_SIM)
+        except Exception:  # pragma: no cover - defensive: never fail an answer
+            nb = []
+        out[t] = frozenset(w for w, _ in nb)
+    return out
+
+
 def score_candidates(question: str, cands: List[Candidate], qtype: str,
-                     embedder=None, ranks: Optional[Dict[int, int]] = None) -> List[str]:
+                     embedder=None, ranks: Optional[Dict[int, int]] = None,
+                     meaning=None) -> List[str]:
     """Score in place; returns the question's content stems."""
     q = query_stems(question)
     if not cands or not q:
@@ -489,7 +457,21 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
             idf[t] *= 0.3
     total_idf = sum(idf.values()) or 1.0
     avg_len = sum(len(c.stems) for c in cands) / n_docs or 1.0
-    qvec = embedder.embed(question) if embedder is not None else None
+    qvec = None
+    if embedder is not None:
+        qvec = (embedder.embed_query(question) if hasattr(embedder, "embed_query")
+                else embedder.embed(question))
+    if qvec is not None:
+        batch = getattr(embedder, "embed_batch", None)
+        texts = [c.text for c in cands]
+        svecs = batch(texts) if batch is not None else [embedder.embed(t) for t in texts]
+    nbrs = _neighbour_sets(meaning, q)
+    mvec = None
+    if meaning is not None and hasattr(meaning, "embed_text"):
+        try:
+            mvec = meaning.embed_text(question, expand=True)
+        except Exception:  # pragma: no cover
+            mvec = None
     bm25s = []
     for c in cands:
         tf = Counter(c.stems)
@@ -507,6 +489,8 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
                 cov += idf[t]
             elif f:
                 cov += 0.85 * idf[t]
+            elif nbrs.get(t) and nbrs[t] & tf.keys():
+                cov += NEIGHBOUR_CREDIT * idf[t]
             elif t in ctx or syn & ctx:
                 # Heading words count 3/4: they say what the section is
                 # about, but the sentence itself should carry the fact.
@@ -528,9 +512,13 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
                                          for t in q))
         bm25s.append(bm)
         if qvec is not None:
-            c.cos = max(0.0, cosine(qvec, embedder.embed(c.text)))
+            c.cos = max(0.0, cosine(qvec, svecs[len(bm25s) - 1]))
+        if mvec is not None:
+            sv = meaning.embed_text(c.text)
+            c.meaning = max(0.0, float(sv @ mvec)) if sv is not None else 0.0
     max_bm = max(bm25s) or 1.0
     max_cos = max((c.cos for c in cands), default=0.0) or 1.0
+    max_mean = max((c.meaning for c in cands), default=0.0) or 1.0
     ranks = ranks or {}
     quantity = bool(_QUANTITY_NOUN.search(question))
     percent = bool(_PERCENT_Q.search(question))
@@ -556,6 +544,7 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
         # one under "Exchanges" that mentions returned items in passing.
         head = (sum(idf[t] for t in q if t in c.context) / total_idf) if c.context else 0.0
         c.score = (0.55 * c.coverage + 0.15 * bm / max_bm + 0.15 * c.cos / max_cos
+                   + MEANING_WEIGHT * c.meaning / max_mean
                    + 0.10 * prior + c.bonus + subject + 0.12 * head + (0.03 if c.lead and head else 0.0)
                    - (0.05 if c.table_row and qtype not in ("count", "list", "compare") else 0.0))
     return q
@@ -666,9 +655,44 @@ def decline_text(doc_names: Sequence[str]) -> str:
     return base + " Try rephrasing your question."
 
 
+# Neural meaning path. With a neural sentence-embedding model loaded
+# (EMBEDDING_BACKEND=onnx), a question that shares too few words with any
+# sentence can still be answered when one sentence is clearly closest in
+# meaning: cosine >= MEANING_MIN and ahead of the next different sentence by
+# MEANING_MARGIN. Both were set on the tuning sets (paraphrase, non-English,
+# gate) and then checked on the held-out set; see docs/meaning-model.md.
+# Never used with the hashing embedder, whose cosine is about spelling.
+MEANING_MIN = 0.65
+MEANING_MARGIN = 0.08
+
+
+def _neural(embedder) -> bool:
+    name = getattr(embedder, "name", "hashing") or "hashing"
+    return embedder is not None and not name.startswith("hashing")
+
+
+def _meaning_pick(cands: List[Candidate], embedder) -> Optional[Candidate]:
+    if not _neural(embedder) or not cands:
+        return None
+    ranked = sorted(cands, key=lambda c: (-c.cos, c.n, c.idx))
+    top = ranked[0]
+    nxt = next((c for c in ranked[1:] if c.text != top.text), None)
+    second = nxt.cos if nxt is not None else 0.0
+    if top.cos >= MEANING_MIN and top.cos - second >= MEANING_MARGIN:
+        return top
+    return None
+
+
+def _meaning_reply(top: Candidate, qtype: str) -> LocalReply:
+    lines = [_lead(qtype), "", cite(top.text, top.n), "",
+             "This passage matches your question by meaning rather than by its "
+             "exact words, so please check the cited source."]
+    return LocalReply("\n".join(lines), qtype=qtype, used=[top.n])
+
+
 def answer_from_passages(question: str, passages: Sequence[Passage], embedder=None,
                          unsure: bool = False, doc_names: Sequence[str] = (),
-                         scoring_query: str = "") -> LocalReply:
+                         scoring_query: str = "", meaning=None) -> LocalReply:
     """The core: an extractive, cited answer, or a decline.
 
     ``scoring_query`` is the retrieval query when it differs from the user's
@@ -680,7 +704,7 @@ def answer_from_passages(question: str, passages: Sequence[Passage], embedder=No
     for p in passages:
         cands.extend(passage_sentences(p.n, p.text, p.section, p.title))
     ranks = {p.n: p.rank for p in passages}
-    q = score_candidates(scoring_query or question, cands, qtype, embedder, ranks)
+    q = score_candidates(scoring_query or question, cands, qtype, embedder, ranks, meaning)
     if not q or not cands:
         return LocalReply(decline_text(doc_names), declined=True, qtype=qtype,
                           reason="No passage sentences to answer from.")
@@ -696,6 +720,9 @@ def answer_from_passages(question: str, passages: Sequence[Passage], embedder=No
         need = max(need, MIN_COVERAGE_MISSING)
     best = max(cands, key=lambda c: (c.coverage, c.score))
     if best.coverage < need:
+        pick = _meaning_pick(cands, embedder)
+        if pick is not None:
+            return _meaning_reply(pick, qtype)
         return LocalReply(decline_text(doc_names), declined=True, qtype=qtype,
                           reason="Best sentence covers {:.0%} of the question's content words "
                                  "(needs {:.0%}).".format(best.coverage, need))
@@ -717,6 +744,8 @@ def answer_from_passages(question: str, passages: Sequence[Passage], embedder=No
         have = set(top.stems) | set(top.context)
         for t in list(have):
             have |= _SYNONYMS.get(t, frozenset())
+        nbrs = _neighbour_sets(meaning, q)
+        have |= {t for t in q if nbrs.get(t, frozenset()) & set(top.stems)}
         # "How much does it COST" is answered by "$58", "are absences
         # PENALIZED" by "costs 2 percentage points": an attribute word is
         # satisfied by a figure.
@@ -724,6 +753,9 @@ def answer_from_passages(question: str, passages: Sequence[Passage], embedder=No
         missing = [t for t in q if t not in have and t not in _WEAK_VERBS
                    and not (figure and t in _ATTRIBUTE)]
         if missing:
+            pick = _meaning_pick(cands, embedder)
+            if pick is not None:
+                return _meaning_reply(pick, qtype)
             return LocalReply(decline_text(doc_names), declined=True, qtype=qtype,
                               reason="Loose match and the best sentence lacks: {}.".format(
                                   ", ".join(missing)))
@@ -867,13 +899,15 @@ class LocalLLM:
     model = LOCAL_MODEL_NAME
     provider = "local"
 
-    def __init__(self, embedder=None):
+    def __init__(self, embedder=None, meaning=None):
         self.embedder = embedder
+        # The notebook's built-in meaning model (app.core.semantic), if any.
+        self.meaning = meaning
 
     def answer(self, question: str, passages: Sequence[Passage], unsure: bool = False,
                doc_names: Sequence[str] = (), scoring_query: str = "") -> LocalReply:
         return answer_from_passages(question, passages, self.embedder, unsure, doc_names,
-                                    scoring_query)
+                                    scoring_query, self.meaning)
 
     def complete(self, system: str, messages: List[Dict], max_tokens: int = 0):
         from app.core.llm import LLMResult

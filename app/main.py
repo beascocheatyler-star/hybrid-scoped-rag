@@ -105,6 +105,20 @@ def _parse_scope(
 # --------------------------------------------------------------------------
 
 
+
+def _meaning_model_text(store, settings) -> str:
+    from app.core import semantic as _semantic
+    if settings.semantic_weight <= 0:
+        return "off (SEMANTIC_WEIGHT=0)"
+    if not _semantic.available():
+        return "off (NumPy is not installed)"
+    index = getattr(store, "index", None)
+    model = index.semantic_model() if index is not None else None
+    if model is None:
+        return "waiting for more text (needs a few pages of text)"
+    return "built-in LSA, {} dims, {} terms, trained on {} passages".format(
+        model.dimensions, len(model.vocab), model.n_trained)
+
 @app.get("/api/status", response_model=StatusResponse, tags=["status"])
 def status() -> StatusResponse:
     """Health and configuration summary. Safe to call without an API key."""
@@ -131,6 +145,8 @@ def status() -> StatusResponse:
             rrf_k=settings.rrf_k,
             lexical_weight=settings.lexical_weight,
             dense_weight=settings.dense_weight,
+            semantic_weight=settings.semantic_weight,
+            meaning_model=_meaning_model_text(store, settings),
             dense_rescue_floor=settings.dense_rescue_floor,
             hybrid_enabled=settings.hybrid_enabled,
         ),
@@ -319,6 +335,8 @@ def search(body: SearchRequest) -> SearchResponse:
         scope=scope,
         scope_matched_documents=matched,
         dense_rescue_floor=settings.dense_rescue_floor,
+        expansion_rescue_floor=settings.expansion_rescue_floor,
+        dense_rescue_top_n=settings.dense_rescue_top_n,
     )
 
     return SearchResponse(

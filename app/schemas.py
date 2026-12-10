@@ -175,6 +175,10 @@ class RetrievalInfo(BaseModel):
     dense_weight: float
     dense_rescue_floor: float
     hybrid_enabled: bool
+    semantic_weight: float = 1.0
+    # The built-in meaning model for this (default) notebook, e.g.
+    # "built-in LSA, 96 dims, 1400 terms", or why there is none.
+    meaning_model: str = ""
 
 
 class StatusResponse(BaseModel):

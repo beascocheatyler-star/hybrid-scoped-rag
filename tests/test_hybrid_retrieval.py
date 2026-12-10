@@ -156,6 +156,7 @@ def test_hit_records_both_ranks_when_both_retrievers_agree(embedder):
 def test_dense_only_hit_has_no_lexical_rank(embedder):
     """A chunk sharing no query terms can still arrive via the dense retriever."""
     index = make_index(embedder)
+    index.expand_queries = False  # "textbook" -> "materials" would match lexically
     add(index, "c1", "required materials and course supplies")
 
     hits = index.search("textbook")
@@ -167,6 +168,7 @@ def test_dense_only_hit_has_no_lexical_rank(embedder):
 
 def test_disabling_dense_weight_yields_pure_lexical(embedder):
     index = make_index(embedder, dense_weight=0.0)
+    index.expand_queries = False  # "textbook" -> "materials" would match lexically
     add(index, "c1", "required materials and course supplies")
     # With no lexical overlap and dense disabled, nothing is retrievable.
     assert index.search("textbook") == []

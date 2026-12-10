@@ -166,6 +166,8 @@ def eval_gate(nbs, out: Dict, settings: Settings) -> List[Dict]:
             scope=scope,
             scope_matched_documents=store.count_matching(scope),
             dense_rescue_floor=settings.dense_rescue_floor,
+            expansion_rescue_floor=settings.expansion_rescue_floor,
+            dense_rescue_top_n=settings.dense_rescue_top_n,
         )
         expected.append(r["expected"])
         answered.append(res.allows_llm)
@@ -201,6 +203,8 @@ def eval_followups(nbs, out: Dict, settings: Settings) -> None:
                 {"role": "assistant", "content": "(answer)"}]
         p = plan_query(r["turns"][-1], hist, store, settings.relevance_floor,
                        settings.dense_rescue_floor, top_k=TOP_K,
+                       expansion_rescue_floor=settings.expansion_rescue_floor,
+                       dense_rescue_top_n=settings.dense_rescue_top_n,
                        rewrite_mode=settings.query_rewrite)
         if r.get("expected", "answer") == "answer":
             n_ok += 1

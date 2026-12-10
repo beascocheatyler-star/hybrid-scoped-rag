@@ -29,7 +29,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from app.core.guard import ScopeDecision, ScopeResult, classify
+from app.core.guard import EXPANSION_RESCUE_FLOOR, ScopeDecision, ScopeResult, classify
 from app.core.llm import UNTRUSTED_DATA_RULE
 from app.core.metadata import ScopeFilter
 from app.core.retrieval import Chunk, SearchHit, tokenize
@@ -108,6 +108,8 @@ def plan_query(
     top_k: int = 6,
     rewrite_mode: str = "heuristic",
     rewriter: Optional[Callable[[str, str], str]] = None,
+    expansion_rescue_floor: float = EXPANSION_RESCUE_FLOOR,
+    dense_rescue_top_n: int = 1,
 ) -> QueryPlan:
     matched = store.count_matching(scope)
 
@@ -116,7 +118,9 @@ def plan_query(
         res = classify(text, hits, relevance_floor=relevance_floor,
                        corpus_empty=store.is_empty, scope=scope,
                        scope_matched_documents=matched,
-                       dense_rescue_floor=dense_rescue_floor)
+                       dense_rescue_floor=dense_rescue_floor,
+                       expansion_rescue_floor=expansion_rescue_floor,
+                       dense_rescue_top_n=dense_rescue_top_n)
         return hits, res
 
     raw_hits, raw = gate(question)

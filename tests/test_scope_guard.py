@@ -304,7 +304,14 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     honest limitation of the zero-dependency default, and it is recorded here
     and in docs/scope-tuning.md rather than papered over.
     """
-    result = decide(syllabus_store, "What textbook do I need?")
+    # Query expansion (bundled synonyms, app/core/lexicon.py) now closes this
+    # particular gap; see test_query_expansion_closes_the_textbook_gap. This
+    # test pins the hashing-only behaviour with expansion switched off.
+    syllabus_store.index.expand_queries = False
+    try:
+        result = decide(syllabus_store, "What textbook do I need?")
+    finally:
+        syllabus_store.index.expand_queries = True
 
     assert result.decision == ScopeDecision.OUT_OF_SCOPE
     assert not result.rescued_by_dense, (
@@ -314,3 +321,19 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     # The improvement over the predecessor: retrieval is no longer empty-handed.
     assert result.hits, "Dense retrieval should surface candidates BM25 missed"
     assert any(h.dense_rank is not None for h in result.hits)
+
+
+def test_query_expansion_closes_the_textbook_gap(syllabus_store):
+    """With expansion on (the default), "textbook" is swapped for the
+    syllabus's own "materials" and the question is lifted to borderline (never
+    to in_scope) by the expansion rescue, while the exact-word relevance the
+    gate reports is unchanged."""
+    result = decide(syllabus_store, "What textbook do I need?")
+    assert result.decision == ScopeDecision.BORDERLINE
+    assert result.rescued_by_expansion and not result.rescued_by_dense
+    assert ("textbook", "materials") in result.hits[0].expansions
+    # Disabled by a floor of 1.0.
+    hits = syllabus_store.index.search("What textbook do I need?", top_k=6)
+    off = classify("What textbook do I need?", hits, relevance_floor=FLOOR,
+                   corpus_empty=False, expansion_rescue_floor=1.0)
+    assert off.decision == ScopeDecision.OUT_OF_SCOPE

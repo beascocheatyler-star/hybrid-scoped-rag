@@ -305,6 +305,8 @@ class ChatEngine:
             question, history, self.store,
             relevance_floor=self.settings.relevance_floor,
             dense_rescue_floor=self.settings.dense_rescue_floor,
+            expansion_rescue_floor=self.settings.expansion_rescue_floor,
+            dense_rescue_top_n=self.settings.dense_rescue_top_n,
             scope=scope, top_k=self.settings.top_k,
             rewrite_mode=self.settings.query_rewrite, rewriter=rewriter)
 
@@ -385,6 +387,8 @@ class ChatEngine:
                 reason=scope.reason, model=LOCAL_MODEL_NAME, documents_in_scope=matched,
                 scope_description=scope.scope_description, usage={"input_tokens": 0, "output_tokens": 0})
         llm.embedder = self.store.embedder
+        model_of = getattr(self.store.index, "semantic_model", None)
+        llm.meaning = model_of() if model_of is not None else None
         scope.hits = self._expand_fragments(scope.hits)
         passages = [Passage(i, h.chunk.text, h.chunk.doc_name, rank=i - 1,
                             section=h.chunk.section_path or "")
@@ -414,7 +418,7 @@ class ChatEngine:
             scope_description=scope.scope_description,
         )
         cite = "Cite supporting passages with bracketed numbers, e.g. [1] or [2][3]."
-        if scope.rescued_by_dense:
+        if scope.rescued_by_dense or scope.rescued_by_expansion:
             # The lexical gate would have refused this outright; only semantic
             # similarity brought it through: the strictest instruction.
             instruction = (
@@ -534,6 +538,7 @@ class ChatEngine:
             "decision": result.decision, "reason": result.reason, "allowed": result.allows_llm,
             "relevance": round(result.best_score, 4), "coverage": round(result.coverage, 4),
             "dense_score": round(result.dense_score, 4), "rescued_by_dense": result.rescued_by_dense,
+            "rescued_by_expansion": result.rescued_by_expansion,
             "documents_in_scope": matched, "scope_description": result.scope_description,
             "refusal": None if result.allows_llm else refusal_message(
                 result, assistant_name=persona.name, topic=persona.topic,

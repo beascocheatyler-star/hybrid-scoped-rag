@@ -134,6 +134,10 @@ CONFIDENT_RELEVANCE = 0.50
 # much wider and wants a substantially higher floor (~0.5); re-run the script
 # after switching backends. Set DENSE_RESCUE_FLOOR=1.0 to disable rescue.
 DENSE_RESCUE_FLOOR = 0.36
+# Expansion rescue (see Settings.expansion_rescue_floor and
+# docs/meaning-model.md): the best hit's relevance recomputed after swapping
+# question words for inflections/synonyms the notebook uses.
+EXPANSION_RESCUE_FLOOR = 0.50
 
 
 class ScopeDecision:
@@ -165,6 +169,8 @@ class ScopeResult:
     # clearest demonstration that hybrid retrieval is doing something BM25
     # could not.
     rescued_by_dense: bool = False
+    # Set when query expansion (inflections + bundled synonyms) lifted it.
+    rescued_by_expansion: bool = False
     scope_description: str = ""
 
     @property
@@ -221,6 +227,8 @@ def classify(
     scope: Optional[ScopeFilter] = None,
     scope_matched_documents: Optional[int] = None,
     dense_rescue_floor: float = DENSE_RESCUE_FLOOR,
+    expansion_rescue_floor: float = EXPANSION_RESCUE_FLOOR,
+    dense_rescue_top_n: int = 1,
 ) -> ScopeResult:
     """Decide whether ``question`` may be answered from the scoped corpus."""
     # The gate reads the hit with the strongest *lexical* evidence among the
@@ -233,6 +241,12 @@ def classify(
     best = relevance(best_hit)
     coverage = best_hit.coverage if best_hit else 0.0
     best_dense = max((h.dense_score for h in hits), default=0.0)
+    # Rescue signal: the mean of the top-n dense similarities. n=1 (hashing)
+    # is the best match, as always; a neural model uses n=2, so one stray
+    # high-similarity chunk cannot rescue an off-topic question alone.
+    top_dense = sorted((h.dense_score for h in hits), reverse=True)[:max(1, dense_rescue_top_n)]
+    rescue_dense = (sum(top_dense) / max(1, dense_rescue_top_n)) if top_dense else 0.0
+    best_expanded = max((h.expanded_relevance for h in hits), default=0.0)
     scope_description = scope.describe() if scope and not scope.is_empty else ""
 
     if corpus_empty:
@@ -298,7 +312,7 @@ def classify(
         # the floor would make the bot answer things a lower floor refused.
         # The floor must stay monotonic: higher floor, never more answers.
         rescue_allowed = relevance_floor <= CONFIDENT_RELEVANCE
-        if hits and rescue_allowed and best_dense >= dense_rescue_floor:
+        if hits and rescue_allowed and rescue_dense >= dense_rescue_floor:
             return ScopeResult(
                 decision=ScopeDecision.BORDERLINE,
                 hits=hits,
@@ -313,6 +327,26 @@ def classify(
                     "{:.3f} — the wording differs from the source. Asking the "
                     "model to verify the context before answering.".format(
                         best, relevance_floor, best_dense, dense_rescue_floor
+                    )
+                ),
+            )
+        if hits and rescue_allowed and best_expanded >= expansion_rescue_floor:
+            swaps = ", ".join("{}→{}".format(a, b) for a, b in hits[0].expansions)
+            return ScopeResult(
+                decision=ScopeDecision.BORDERLINE,
+                hits=hits,
+                best_score=best,
+                coverage=coverage,
+                dense_score=best_dense,
+                rescued_by_dense=False,
+                rescued_by_expansion=True,
+                scope_description=scope_description,
+                reason=(
+                    "Lexical relevance {:.3f} is below the floor of {:.3f}, but "
+                    "with the notebook's own word forms ({}) it is {:.3f}, at "
+                    "or above the expansion rescue threshold of {:.3f}. Asking "
+                    "the model to verify the context before answering.".format(
+                        best, relevance_floor, swaps, best_expanded, expansion_rescue_floor
                     )
                 ),
             )

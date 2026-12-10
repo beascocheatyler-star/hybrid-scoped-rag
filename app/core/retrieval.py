@@ -35,16 +35,20 @@ two was the main design risk here, and keeping them separate is deliberate.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.core.embedding import Embedder, cosine
 from app.core.metadata import ScopeFilter
+
+logger = logging.getLogger(__name__)
 
 # Common words carry no topical signal, so they would otherwise inflate the
 # relevance of off-topic questions and defeat the scope gate.
@@ -193,6 +197,13 @@ class SearchHit:
     # taking it on faith.
     lexical_rank: Optional[int] = None
     dense_rank: Optional[int] = None
+    # Built-in meaning model (LSA) cosine and rank, when the notebook has one.
+    semantic_score: float = 0.0
+    semantic_rank: Optional[int] = None
+    # Query expansion: (question word, corpus word) swaps, and this hit's
+    # gate-style relevance computed with the swapped words (0 when none).
+    expansions: Tuple[Tuple[str, str], ...] = ()
+    expanded_relevance: float = 0.0
 
     @property
     def retrievers(self) -> List[str]:
@@ -201,6 +212,8 @@ class SearchHit:
             found.append("lexical")
         if self.dense_rank is not None:
             found.append("dense")
+        if self.semantic_rank is not None:
+            found.append("meaning")
         return found
 
 
@@ -217,6 +230,7 @@ class HybridIndex:
         rrf_k: int = RRF_K_DEFAULT,
         lexical_weight: float = 1.0,
         dense_weight: float = 1.0,
+        semantic_weight: float = 1.0,
     ):
         self._lock = threading.RLock()
         self._chunks: List[Chunk] = []
@@ -237,6 +251,19 @@ class HybridIndex:
         self.rrf_k = max(1, int(rrf_k))
         self.lexical_weight = max(0.0, float(lexical_weight))
         self.dense_weight = max(0.0, float(dense_weight))
+        # Built-in meaning model (app/core/semantic.py), trained lazily on this
+        # index's chunks; a third ranked list in the fusion.
+        self.semantic_weight = max(0.0, float(semantic_weight))
+        self.semantic_cache: Optional[Path] = None
+        self._sem = None
+        self._sem_vecs: Dict[int, object] = {}
+        self._sem_matrix = None
+        self._sem_retrain = True
+        # Query expansion (bundled inflection + synonym table, app/core/lexicon):
+        # a question word the notebook never uses is swapped for a form or
+        # synonym it does use ("wore" -> "worn", "cheating" -> "plagiarism").
+        self.expand_queries = True
+        self._stem_map: Optional[Dict[str, List[str]]] = None
 
     # --- introspection -------------------------------------------------
 
@@ -289,6 +316,19 @@ class HybridIndex:
 
         with self._lock:
             self._matrix = None
+            self._sem_matrix = None
+            self._stem_map = None
+            if self._sem is not None:
+                # Incremental: fold new chunks into the current model now;
+                # retrain later if the corpus has grown a lot.
+                from app.core import semantic as _semantic
+                for chunk in chunks:
+                    self._sem_vecs[id(chunk)] = self._sem.vector(_semantic.term_counts(chunk.term_freqs))
+                grown = len(self._chunks) + len(chunks) - self._sem.n_chunks
+                if grown > _semantic.RETRAIN_GROWTH * self._sem.n_chunks:
+                    self._sem_retrain = True
+            else:
+                self._sem_retrain = True
             for chunk in chunks:
                 for term in chunk.term_freqs:
                     self._postings.setdefault(term, []).append(chunk)
@@ -304,6 +344,9 @@ class HybridIndex:
         """Drop every chunk belonging to ``doc_id``. Returns the number removed."""
         with self._lock:
             self._matrix = None
+            self._sem_matrix = None
+            self._stem_map = None
+            self._sem_retrain = True
             keep: List[Chunk] = []
             removed = 0
             for chunk in self._chunks:
@@ -341,11 +384,125 @@ class HybridIndex:
     def clear(self) -> None:
         with self._lock:
             self._matrix = None
+            self._sem, self._sem_vecs, self._sem_matrix = None, {}, None
+            self._stem_map = None
+            self._sem_retrain = True
             self._postings = {}
             self._seq = {}
             self._chunks = []
             self._doc_freqs = Counter()
             self._total_length = 0
+
+    # --- query expansion ------------------------------------------------
+
+    def _present(self, term: str) -> bool:
+        posting = self._postings.get(term, ())
+        if self._cand_ids is None:
+            return bool(posting)
+        return any(id(c) in self._cand_ids for c in posting)
+
+    def expand_terms(self, query_terms: List[str]) -> Tuple[List[str], List[Tuple[str, str]]]:
+        """Swap each query term absent from the (scoped) corpus for an
+        inflection or bundled synonym the corpus does contain. The number of
+        terms is unchanged, so BM25 normalisation and the gate's calibration
+        mean the same thing. Returns (terms, [(original, replacement)]).
+        Call with the lock held and ``_cand_ids`` set."""
+        if not self.expand_queries:
+            return query_terms, []
+        from app.core.lexicon import SYNONYMS, stem
+        if self._stem_map is None:
+            m: Dict[str, List[str]] = {}
+            for term in self._postings:
+                if len(term) > 2 and not term.isdigit():
+                    m.setdefault(stem(term), []).append(term)
+            for key in m:
+                m[key].sort(key=lambda t: (-self._doc_freqs.get(t, 0), t))
+            self._stem_map = m
+        out, subs = [], []
+        cache: Dict[str, Optional[str]] = {}
+        for term in query_terms:
+            if term in cache:
+                rep = cache[term]
+            else:
+                rep = None
+                if len(term) > 2 and not term.isdigit() and term.isascii() and not self._present(term):
+                    st = stem(term)
+                    for option in [st] + sorted(SYNONYMS.get(st, ())):
+                        for cand in self._stem_map.get(option, ()):
+                            if cand != term and self._present(cand):
+                                rep = cand
+                                break
+                        if rep:
+                            break
+                cache[term] = rep
+            if rep:
+                subs.append((term, rep))
+                out.append(rep)
+            else:
+                out.append(term)
+        return out, subs
+
+    # --- built-in meaning model -----------------------------------------
+
+    def semantic_model(self):
+        """The notebook's meaning model, (re)trained if needed; None when the
+        corpus is too small, NumPy is missing, or it is turned off."""
+        from app.core import semantic as _semantic
+        if self.semantic_weight <= 0.0 or not _semantic.available():
+            return None
+        with self._lock:
+            if self._sem_retrain:
+                self._sem_retrain = False
+                chunks = list(self._chunks)
+                fp = _semantic.fingerprint([c.chunk_id for c in chunks])
+                model = None
+                if self.semantic_cache is not None:
+                    model = _semantic.SemanticModel.load(self.semantic_cache, fp)
+                if model is None:
+                    model = _semantic.SemanticModel.train(
+                        _semantic.units_for_chunks(chunks), [c.chunk_id for c in chunks])
+                    if model is not None and self.semantic_cache is not None:
+                        try:
+                            model.save(self.semantic_cache)
+                        except OSError:
+                            logger.warning("Could not cache the meaning model.", exc_info=True)
+                self._sem = model
+                self._sem_vecs = {}
+                self._sem_matrix = None
+                if model is not None:
+                    for c in chunks:
+                        self._sem_vecs[id(c)] = model.vector(_semantic.term_counts(c.term_freqs))
+            return self._sem
+
+    def semantic_vector(self, chunk: "Chunk"):
+        with self._lock:
+            return self._sem_vecs.get(id(chunk))
+
+    def _semantic_ranking(self, query: str, candidates: Sequence["Chunk"], depth: int):
+        model = self.semantic_model()
+        if model is None:
+            return []
+        qv = model.embed_text(query, expand=True)
+        if qv is None:
+            return []
+        with self._lock:
+            if self._sem_matrix is None:
+                chunks = list(self._chunks)
+                m = _np.zeros((len(chunks), model.dimensions))
+                for i, c in enumerate(chunks):
+                    v = self._sem_vecs.get(id(c))
+                    if v is not None:
+                        m[i] = v
+                self._sem_matrix = (chunks, {id(c): i for i, c in enumerate(chunks)}, m)
+            chunks, row_of, m = self._sem_matrix
+        sims = m @ qv
+        if self._cand_ids is not None:
+            rows = [row_of[id(c)] for c in candidates if id(c) in row_of]
+        else:
+            rows = range(len(chunks))
+        scored = [(float(sims[i]), chunks[i]) for i in rows if sims[i] > 0.0]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return scored[:depth]
 
     # --- scoring internals ---------------------------------------------
 
@@ -611,6 +768,8 @@ class HybridIndex:
             # in scope. Global IDF keeps BM25 scores comparable across filters,
             # which is what the calibrated gate threshold assumes.
             n_docs = len(self._chunks)
+            original_terms = query_terms
+            query_terms, subs = self.expand_terms(query_terms)
 
             if _np is not None and len(candidates) >= _NUMPY_MIN:
                 lexical, max_possible, dense = self._vector_rankings(
@@ -621,21 +780,33 @@ class HybridIndex:
                 )
                 dense = self._dense_ranking(query, candidates)
 
-            fused = self._fuse(lexical[:depth], dense[:depth])
+            # The scope gate keeps reading evidence for the question's own
+            # words (its floor was calibrated that way); expansion changes the
+            # ranking and is reported separately as expanded_relevance.
+            if subs:
+                gate_lexical, gate_max = self._lexical_ranking(original_terms, candidates, n_docs)
+                exp_cov = self._coverage(set(query_terms), candidates)
+            else:
+                gate_lexical, gate_max, exp_cov = lexical, max_possible, 0.0
+            gate_scores = {id(c): sc for sc, c in gate_lexical}
+            exp_scores = {id(c): sc for sc, c in lexical} if subs else {}
+
+            semantic = self._semantic_ranking(query, candidates, depth)
+            fused = self._fuse(lexical[:depth], dense[:depth], semantic)
             top = fused[:top_k]
             # Lexical anchor: the best BM25 chunk always makes the cut. RRF
             # can rank it below top_k when the dense list disagrees, and then
             # the scope gate (which reads lexical evidence) never saw the
             # strongest keyword match and the answer lacked it.
-            if top and lexical and lexical[0][0] > 0:
-                anchor = lexical[0][1]
+            if top and gate_lexical and gate_lexical[0][0] > 0:
+                anchor = gate_lexical[0][1]
                 if all(e.chunk is not anchor for e in top):
                     for e in fused[top_k:]:
                         if e.chunk is anchor:
                             top = top[:-1] + [e]
                             break
 
-            coverage = self._coverage(set(query_terms), candidates)
+            coverage = self._coverage(set(original_terms), candidates)
 
             hits: List[SearchHit] = []
             for entry in top:
@@ -644,14 +815,21 @@ class HybridIndex:
                         chunk=entry.chunk,
                         score=entry.rrf,
                         normalized=(
-                            (entry.lexical_score / max_possible)
-                            if max_possible > 0
+                            (gate_scores.get(id(entry.chunk), 0.0) / gate_max)
+                            if gate_max > 0
                             else 0.0
                         ),
                         coverage=coverage,
+                        expanded_relevance=(
+                            math.sqrt(exp_scores.get(id(entry.chunk), 0.0) / max_possible * exp_cov)
+                            if subs and max_possible > 0 else 0.0
+                        ),
+                        expansions=tuple(subs),
                         dense_score=entry.dense_score,
                         lexical_rank=entry.lexical_rank,
                         dense_rank=entry.dense_rank,
+                        semantic_score=entry.semantic_score,
+                        semantic_rank=entry.semantic_rank,
                     )
                 )
             return hits
@@ -660,8 +838,9 @@ class HybridIndex:
         self,
         lexical: Sequence[Tuple[float, Chunk]],
         dense: Sequence[Tuple[float, Chunk]],
+        semantic: Sequence[Tuple[float, Chunk]] = (),
     ) -> List["_FusedEntry"]:
-        """Reciprocal Rank Fusion over the two ranked lists."""
+        """Reciprocal Rank Fusion over the ranked lists."""
         entries: Dict[str, _FusedEntry] = {}
 
         for rank, (score, chunk) in enumerate(lexical, start=1):
@@ -675,6 +854,12 @@ class HybridIndex:
             entry.dense_rank = rank
             entry.dense_score = score
             entry.rrf += self.dense_weight / (self.rrf_k + rank)
+
+        for rank, (score, chunk) in enumerate(semantic, start=1):
+            entry = entries.setdefault(chunk.chunk_id, _FusedEntry(chunk=chunk))
+            entry.semantic_rank = rank
+            entry.semantic_score = score
+            entry.rrf += self.semantic_weight / (self.rrf_k + rank)
 
         ordered = list(entries.values())
         # Ties in RRF are common (two chunks found by one retriever each, at
@@ -693,6 +878,8 @@ class _FusedEntry:
     dense_score: float = 0.0
     lexical_rank: Optional[int] = None
     dense_rank: Optional[int] = None
+    semantic_score: float = 0.0
+    semantic_rank: Optional[int] = None
 
 
 # Backwards-compatible alias. The predecessor's class name appears in its tests

@@ -79,6 +79,7 @@ class DocumentStore:
         rrf_k: int = RRF_K_DEFAULT,
         lexical_weight: float = 1.0,
         dense_weight: float = 1.0,
+        semantic_weight: float = 1.0,
     ):
         self.data_dir = Path(data_dir)
         self.chunk_size = chunk_size
@@ -89,6 +90,7 @@ class DocumentStore:
             rrf_k=rrf_k,
             lexical_weight=lexical_weight,
             dense_weight=dense_weight,
+            semantic_weight=semantic_weight,
         )
 
         self._lock = threading.RLock()

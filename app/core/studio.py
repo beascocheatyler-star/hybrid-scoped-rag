@@ -704,7 +704,9 @@ def generate(atype: str, params: Dict, store, source_ids: Optional[List[str]], s
         hits = store.index.search(focus, top_k=settings.top_k, scope=scope)
         res = classify(focus, hits, relevance_floor=settings.relevance_floor, corpus_empty=store.is_empty,
                        scope=scope, scope_matched_documents=store.count_matching(scope),
-                       dense_rescue_floor=settings.dense_rescue_floor)
+                       dense_rescue_floor=settings.dense_rescue_floor,
+                       expansion_rescue_floor=settings.expansion_rescue_floor,
+                       dense_rescue_top_n=settings.dense_rescue_top_n)
         if not res.allows_llm or res.decision in ("small_talk", "meta"):
             raise StudioRefused("The focus “{}” is outside what the selected sources cover ({}).".format(
                 focus, res.reason))

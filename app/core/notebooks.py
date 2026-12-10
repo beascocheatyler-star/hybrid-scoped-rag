@@ -153,6 +153,8 @@ class NotebookStore:
         rrf_k: int = RRF_K_DEFAULT,
         lexical_weight: float = 1.0,
         dense_weight: float = 1.0,
+        semantic_weight: float = 1.0,
+        query_expansion: bool = True,
         max_sources: int = 50,
         max_source_words: int = 500_000,
     ):
@@ -167,7 +169,12 @@ class NotebookStore:
         self.index = HybridIndex(
             embedder=embedder, rrf_k=rrf_k,
             lexical_weight=lexical_weight, dense_weight=dense_weight,
+            semantic_weight=semantic_weight,
         )
+        # The meaning model is derived from the chunks; cache it next to the
+        # notebook's sources, keyed by a fingerprint of its chunk ids.
+        self.index.semantic_cache = self.data_dir / "notebooks" / notebook_id / "semantic.npz"
+        self.index.expand_queries = bool(query_expansion)
         self._lock = threading.RLock()
         self._docs: Dict[str, Document] = {}
         self._load()

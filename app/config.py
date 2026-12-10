@@ -107,6 +107,29 @@ class Settings:
     dense_weight: float = field(
         default_factory=lambda: _env_float("DENSE_WEIGHT", 1.0)
     )
+    # The built-in meaning model (LSA trained on each notebook's own chunks,
+    # app/core/semantic.py) as a third ranked list. 0 turns it off.
+    semantic_weight: float = field(
+        default_factory=lambda: _env_float("SEMANTIC_WEIGHT", 1.0)
+    )
+    # Swap question words the notebook never uses for inflections/synonyms it
+    # does use (bundled table in app/core/lexicon.py). 0 turns it off.
+    query_expansion: bool = field(
+        default_factory=lambda: _env_bool("QUERY_EXPANSION", True)
+    )
+    # Dense rescue reads the mean of the top-n dense similarities (1 = best
+    # hit). Set from the embedder (a neural model uses 2) unless overridden.
+    dense_rescue_top_n: int = field(
+        default_factory=lambda: _env_int("DENSE_RESCUE_TOP_N", 1)
+    )
+    # Relevance recomputed with the expanded words at or above which a
+    # question failing the lexical gate is promoted to borderline (one-way,
+    # like dense rescue). Tuned on eval/datasets: off-topic questions top out
+    # at 0.46. 1.0 disables. (No rescue from the meaning model's cosine: on
+    # small notebooks it scores off-topic questions as high as paraphrases.)
+    expansion_rescue_floor: float = field(
+        default_factory=lambda: _env_float("EXPANSION_RESCUE_FLOOR", 0.50)
+    )
     # Dense similarity at or above which a question failing the lexical gate is
     # promoted to borderline rather than refused. Set to 1.0 to disable.
     dense_rescue_floor: float = field(

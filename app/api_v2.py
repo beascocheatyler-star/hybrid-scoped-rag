@@ -504,6 +504,8 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             question=body.query, hits=hits, relevance_floor=settings.relevance_floor,
             corpus_empty=store.is_empty, scope=scope, scope_matched_documents=matched,
             dense_rescue_floor=settings.dense_rescue_floor,
+            expansion_rescue_floor=settings.expansion_rescue_floor,
+            dense_rescue_top_n=settings.dense_rescue_top_n,
         )
         return SearchResponse(
             query=body.query,

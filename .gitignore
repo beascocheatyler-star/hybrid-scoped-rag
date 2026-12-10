@@ -22,3 +22,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Local meaning model (scripts/hsr-local-setup.sh --meaning-model)
+models/

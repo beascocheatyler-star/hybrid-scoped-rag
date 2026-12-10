@@ -119,20 +119,44 @@ def _meaning_model_text(store, settings) -> str:
     return "built-in LSA, {} dims, {} terms, trained on {} passages".format(
         model.dimensions, len(model.vocab), model.n_trained)
 
+def _reranker_text(settings) -> str:
+    """Name of the active reranker for /api/status ("off" when none)."""
+    mode = (settings.reranker or "off").lower()
+    if mode in ("", "off", "none", "false"):
+        return "off"
+    try:
+        from app.core.query import get_reranker
+        rr = get_reranker(settings)
+    except Exception:  # pragma: no cover - status must never fail
+        rr = None
+    return getattr(rr, "name", None) or ("{} (not loaded)".format(mode) if rr is None else mode)
+
+
 @app.get("/api/status", response_model=StatusResponse, tags=["status"])
 def status() -> StatusResponse:
     """Health and configuration summary. Safe to call without an API key."""
     persona = personas.current
     provider = provider_name(settings)
     local = provider == "local"
+    chat_llm = get_llm(settings, "chat")
+    model = LOCAL_MODEL_NAME if local else settings.model
+    if local:
+        engine = "built-in local engine (extractive, cited; no AI service, no network)"
+    elif provider == "none":
+        engine = "none (retrieval only)"
+    elif getattr(chat_llm, "is_local_model", False) and hasattr(chat_llm, "available"):
+        model = chat_llm.name
+        engine = "{} via Ollama on {} ({}; sentences checked against sources, built-in engine as fallback)".format(
+            chat_llm.model, chat_llm.base_url,
+            "running" if chat_llm.available(timeout=1.0) else "NOT reachable - built-in engine answers")
+    else:
+        engine = "{} via {}".format(settings.model, provider)
     return StatusResponse(
         status="ok",
-        llm_configured=get_llm(settings, "chat") is not None,
-        model=LOCAL_MODEL_NAME if local else settings.model,
+        llm_configured=chat_llm is not None,
+        model=model,
         llm_provider=provider,
-        answer_engine=("built-in local engine (extractive, cited; no AI service, no network)"
-                       if local else "none (retrieval only)" if provider == "none"
-                       else "{} via {}".format(settings.model, provider)),
+        answer_engine=engine,
         documents=len(store.list_documents()),
         chunks=store.total_chunks,
         persona=PersonaModel(**persona.to_dict()),
@@ -149,6 +173,7 @@ def status() -> StatusResponse:
             meaning_model=_meaning_model_text(store, settings),
             dense_rescue_floor=settings.dense_rescue_floor,
             hybrid_enabled=settings.hybrid_enabled,
+            reranker=_reranker_text(settings),
         ),
         facets=store.facets(),
     )

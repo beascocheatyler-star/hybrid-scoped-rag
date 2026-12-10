@@ -886,19 +886,26 @@ def small_talk_reply(question: str, name: str, topic: str, doc_names: Sequence[s
 
 
 def meta_reply(question: str, name: str, topic: str, doc_names: Sequence[str],
-               suggestions: Sequence[str] = ()) -> str:
+               suggestions: Sequence[str] = (), writer: str = "") -> str:
+    """``writer``: name of a local model that writes the answers (LLM_PROVIDER
+    =ollama), so the description matches what actually answers."""
     n = len(doc_names)
     docs = ("I have {} source{}: {}.".format(n, "" if n == 1 else "s", _names(doc_names))
             if n else "No sources have been added yet.")
     if _META_WHO.search(question):
         return ("I'm {}, a fully local assistant for {}. I answer only from the sources you "
                 "add here and cite them with [n] markers, so you can check every sentence. "
-                "I don't use any AI service or internet connection. {}").format(name, topic, docs)
+                "{}I don't use any AI service or internet connection. {}").format(
+                    name, topic, "My answers are written by a model running on this computer ({}). ".format(writer)
+                    if writer else "", docs)
     if _META_DOCS.search(question) and not re.search(r"\b(can|could)\s+you\s+do\b", question, _Q):
         return docs + _suggestion(suggestions)
+    how = ("by writing answers with a local model ({}) from the most relevant passages of "
+           "your sources, checking every sentence against the passage it cites [n]".format(writer)
+           if writer else "by quoting the most relevant sentences from your sources, each with "
+           "a clickable [n] citation")
     return ("I'm {}, and here's what I can do:\n\n"
-            "- Answer questions about {} by quoting the most relevant sentences from your "
-            "sources, each with a clickable [n] citation.\n"
+            "- Answer questions about {} " + how + ".\n"
             "- Search your sources with hybrid keyword + meaning-based retrieval.\n"
             "- Build study aids in Studio: reports, data tables, mind maps, flashcards and quizzes.\n"
             "- Politely decline questions your sources don't cover, instead of guessing.\n\n"

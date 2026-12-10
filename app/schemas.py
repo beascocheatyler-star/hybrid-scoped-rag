@@ -179,14 +179,18 @@ class RetrievalInfo(BaseModel):
     # The built-in meaning model for this (default) notebook, e.g.
     # "built-in LSA, 96 dims, 1400 terms", or why there is none.
     meaning_model: str = ""
+    # "off", or the local cross-encoder, e.g. "onnx:mmarco-mMiniLMv2-L12-H384-v1".
+    reranker: str = "off"
 
 
 class StatusResponse(BaseModel):
     status: str
     llm_configured: bool
     model: str
-    # anthropic | openai | local | none. "local" is the built-in extractive
-    # answer engine: no model, no download, no network.
+    # anthropic | openai | ollama | local | none. "local" is the built-in
+    # extractive answer engine: no model, no download, no network. "ollama" is
+    # a model on this machine (loopback only) with the built-in engine as its
+    # fallback.
     llm_provider: str = "local"
     answer_engine: str = ""
     documents: int

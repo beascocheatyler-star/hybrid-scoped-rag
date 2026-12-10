@@ -187,8 +187,14 @@ def support_score(sentence: str, passage: str, embedder: Optional[Embedder] = No
 
 
 def process(answer: str, passages: Sequence[SearchHit], embedder: Optional[Embedder] = None,
-            support_floor: float = SUPPORT_FLOOR_DEFAULT) -> CitedAnswer:
-    """Parse, validate and verify the citations in a model answer."""
+            support_floor: float = SUPPORT_FLOOR_DEFAULT, meaning=None,
+            meaning_floor: float = 1.0) -> CitedAnswer:
+    """Parse, validate and verify the citations in a model answer.
+
+    ``meaning(sentence, n)``, when given (a neural meaning model is loaded),
+    is the cosine of the sentence to the closest sentence of passage n; at or
+    above ``meaning_floor`` it counts as support, so an answer written in
+    another language than its source can still be verified."""
     k = len(passages)
     hallucinated: List[int] = []
 
@@ -229,6 +235,10 @@ def process(answer: str, passages: Sequence[SearchHit], embedder: Optional[Embed
                 if embedder is not None and n not in pvecs:
                     pvecs[n] = chunk.embedding or embedder.embed(chunk.text)
                 sc = support_score(sent.text, chunk.text, embedder, svec, pvecs.get(n))
+                if meaning is not None and sc < support_floor:
+                    m = meaning(sent.text, n)
+                    if m >= meaning_floor:
+                        sc = max(sc, m)
                 support_by_marker[n] = max(support_by_marker.get(n, 0.0), sc)
                 best = max(best, sc)
             sent.support = round(best, 4)

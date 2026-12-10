@@ -171,6 +171,10 @@ class ScopeResult:
     rescued_by_dense: bool = False
     # Set when query expansion (inflections + bundled synonyms) lifted it.
     rescued_by_expansion: bool = False
+    # Set when the local cross-encoder reranker (if installed) read the
+    # question with the best passages and judged one relevant (logit >= 0,
+    # i.e. P(relevant) > 0.5) after the gate had refused it.
+    rescued_by_rerank: bool = False
     scope_description: str = ""
 
     @property

@@ -304,9 +304,8 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     honest limitation of the zero-dependency default, and it is recorded here
     and in docs/scope-tuning.md rather than papered over.
     """
-    # Query expansion (bundled synonyms, app/core/lexicon.py) now closes this
-    # particular gap; see test_query_expansion_closes_the_textbook_gap. This
-    # test pins the hashing-only behaviour with expansion switched off.
+    # Pinned with query expansion off (it is on by default; "materials" is
+    # deliberately not swapped in for "textbook": lexicon.NO_EXPANSION).
     syllabus_store.index.expand_queries = False
     try:
         result = decide(syllabus_store, "What textbook do I need?")
@@ -323,17 +322,24 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     assert any(h.dense_rank is not None for h in result.hits)
 
 
-def test_query_expansion_closes_the_textbook_gap(syllabus_store):
-    """With expansion on (the default), "textbook" is swapped for the
-    syllabus's own "materials" and the question is lifted to borderline (never
-    to in_scope) by the expansion rescue, while the exact-word relevance the
-    gate reports is unchanged."""
-    result = decide(syllabus_store, "What textbook do I need?")
+def test_query_expansion_rescues_a_reworded_question(support_store):
+    """"deliver" never appears in the policy, "delivery" does: with expansion
+    on (the default) the question is lifted to borderline (never in_scope) by
+    the expansion rescue, while the exact-word relevance the gate reports is
+    unchanged. A floor of 1.0 disables it."""
+    q = "Can you deliver to Canada?"
+    result = decide(support_store, q)
     assert result.decision == ScopeDecision.BORDERLINE
     assert result.rescued_by_expansion and not result.rescued_by_dense
-    assert ("textbook", "materials") in result.hits[0].expansions
-    # Disabled by a floor of 1.0.
-    hits = syllabus_store.index.search("What textbook do I need?", top_k=6)
-    off = classify("What textbook do I need?", hits, relevance_floor=FLOOR,
-                   corpus_empty=False, expansion_rescue_floor=1.0)
+    assert ("deliver", "delivery") in result.hits[0].expansions
+    hits = support_store.index.search(q, top_k=6)
+    off = classify(q, hits, relevance_floor=FLOOR, corpus_empty=False,
+                   expansion_rescue_floor=1.0)
     assert off.decision == ScopeDecision.OUT_OF_SCOPE
+
+
+def test_generic_synonyms_are_not_swapped_into_searches(syllabus_store):
+    """"materials" may stand for a textbook inside an answer, but it is too
+    generic to search for in its place (NO_EXPANSION)."""
+    hits = syllabus_store.index.search("What textbook do I need?", top_k=6)
+    assert all(("textbook", "materials") not in h.expansions for h in hits)

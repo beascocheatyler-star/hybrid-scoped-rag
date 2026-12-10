@@ -103,3 +103,11 @@ for _g in SYNONYM_GROUPS:
     _words = [stem(w) for w in _g.split()]
     for _w in _words:
         SYNONYMS[_w] = frozenset(SYNONYMS.get(_w, frozenset()) | (set(_words) - {_w}))
+
+
+# Too generic to swap into a search (query expansion in HybridIndex), though
+# still fine as a synonym inside an answer sentence: "materials" stands for a
+# textbook under a "Required materials" heading, but swapping "textbook" for
+# "materials" in a notebook that also holds a chemistry lecture finds the
+# wrong passage.
+NO_EXPANSION = frozenset({"material"})

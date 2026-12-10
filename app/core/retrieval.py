@@ -409,7 +409,7 @@ class HybridIndex:
         Call with the lock held and ``_cand_ids`` set."""
         if not self.expand_queries:
             return query_terms, []
-        from app.core.lexicon import SYNONYMS, stem
+        from app.core.lexicon import NO_EXPANSION, SYNONYMS, stem
         if self._stem_map is None:
             m: Dict[str, List[str]] = {}
             for term in self._postings:
@@ -427,7 +427,7 @@ class HybridIndex:
                 rep = None
                 if len(term) > 2 and not term.isdigit() and term.isascii() and not self._present(term):
                     st = stem(term)
-                    for option in [st] + sorted(SYNONYMS.get(st, ())):
+                    for option in [st] + sorted(SYNONYMS.get(st, frozenset()) - NO_EXPANSION):
                         for cand in self._stem_map.get(option, ()):
                             if cand != term and self._present(cand):
                                 rep = cand

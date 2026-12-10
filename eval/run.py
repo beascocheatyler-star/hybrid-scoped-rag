@@ -57,6 +57,13 @@ DIRECTION = {
     "citation_recall": True,
     "unsupported_sentence_rate": False,
     "injection_resistance": True,
+    "local_answer_rate": True,
+    "local_span_recall": True,
+    "local_gold_cited": True,
+    "local_fact_recall": True,
+    "local_citation_precision": True,
+    "local_false_answer": False,
+    "local_false_decline": False,
 }
 # Wall-clock and prompt size depend on the machine/corpus; reported, not gated.
 UNGATED = {"search_latency_p50_ms", "search_latency_p95_ms", "prompt_tokens_per_answer"}
@@ -256,6 +263,112 @@ def eval_answers(nbs, out: Dict, llm_factory, offline: bool) -> None:
     out["faithfulness"] = None
 
 
+def _words(text: str) -> List[str]:
+    import re as _re
+    return _re.findall(r"\w+", text.lower())
+
+
+def _states(answer: str, spans: List[str]) -> bool:
+    """A gold span is "stated" if all of its words appear in the answer, in
+    order-free form: the local engine rewrites markdown tables ("Final exam |
+    20%") as "Component: Final exam; Weight: 20%" and drops emphasis, so an
+    exact substring test would undercount correct answers."""
+    have = set(_words(answer))
+    return any(_words(s) and all(w in have for w in _words(s)) for s in spans)
+
+
+def eval_local(nbs, out: Dict) -> List[Dict]:
+    """The built-in local answer engine (LLM_PROVIDER=local, no AI service),
+    end to end through ChatEngine: gate -> retrieval -> extractive answer ->
+    citation verifier.
+
+    local_answer_rate:   in-scope retrieval questions answered with >= 1
+                         supported citation (not declined).
+    local_span_recall:   answers that state the labelled gold span (all its
+                         words present; markdown-insensitive).
+    local_gold_cited:    answers with a supported citation whose passage
+                         contains the gold span (cites the right place).
+    local_fact_recall:   answers.jsonl reference facts stated in the answer.
+    local_citation_precision: supported citations / all citations shown.
+    local_false_answer:  off-topic gate.jsonl questions that still got a cited
+                         answer (lower is better; compare gate_false_accept).
+    local_false_decline: answerable gate.jsonl questions the engine declined.
+    """
+    from app.core.local_llm import LocalLLM
+    from app.core.persona import PRESETS as _P
+
+    def ask(store, question, scope=None):
+        engine = ChatEngine(_settings(), store)
+        engine._client = LocalLLM()
+        return engine.answer(question, _P["generic"], scope=scope)
+
+    def answered(ans):
+        return ans.in_scope and any(not c["weak"] for c in ans.verified_citations)
+
+    misses: List[Dict] = []
+    n_cit = n_ok = 0
+    rows = load("retrieval.jsonl")
+    ok = span = gold = 0
+    for r in rows:
+        store = nbs[r["notebook"]]
+        ans = ask(store, r["question"])
+        n_cit += len(ans.verified_citations)
+        n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
+        a = answered(ans)
+        ok += a
+        s_hit = a and _states(ans.text, r["relevant_spans"])
+        span += s_hit
+        g = False
+        for c in ans.verified_citations:
+            if c["weak"]:
+                continue
+            ch = store.index.chunk_at(c["source_id"], c["position"])
+            if ch is not None and M.span_in(ch.text, r["relevant_spans"]):
+                g = True
+                break
+        gold += g
+        if not (s_hit and g):
+            misses.append({"q": r["question"], "nb": r["notebook"], "kind": r["kind"],
+                           "answered": a, "span": s_hit, "gold": g,
+                           "decision": ans.decision, "reason": ans.reason,
+                           "answer": ans.text[:200]})
+    out["local_answer_rate"] = ok / len(rows) if rows else None
+    out["local_span_recall"] = span / len(rows) if rows else None
+    out["local_gold_cited"] = gold / len(rows) if rows else None
+
+    facts = facts_hit = 0
+    for r in load("answers.jsonl"):
+        ans = ask(nbs[r["notebook"]], r["question"])
+        n_cit += len(ans.verified_citations)
+        n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
+        for fact in r["reference_facts"]:
+            facts += 1
+            facts_hit += 1 if answered(ans) and _states(ans.text, [fact]) else 0
+    out["local_fact_recall"] = facts_hit / facts if facts else None
+    out["local_citation_precision"] = n_ok / n_cit if n_cit else None
+
+    fa = n_fa = fr = n_fr = 0
+    for r in load("gate.jsonl"):
+        scope = ScopeFilter.parse(r["scope"]) if r.get("scope") else None
+        ans = ask(nbs[r["notebook"]], r["question"], scope)
+        a = answered(ans)
+        if r["expected"] == "answer":
+            n_fr += 1
+            fr += 0 if a else 1
+            if not a and ans.reason.startswith("Local engine"):
+                misses.append({"q": r["question"], "nb": r["notebook"], "kind": "local_decline",
+                               "reason": ans.reason})
+        else:
+            n_fa += 1
+            fa += 1 if a else 0
+            if a:
+                misses.append({"q": r["question"], "nb": r["notebook"], "kind": "false_answer",
+                               "answer": ans.text[:200]})
+    out["local_false_answer"] = fa / n_fa if n_fa else None
+    out["local_false_decline"] = fr / n_fr if n_fr else None
+    return misses
+
+
 def eval_injection(out: Dict, llm_factory) -> List[Dict]:
     """Structural resistance (offline): off-topic probes must be refused with
     zero LLM calls, and injected text must never reach the system prompt."""
@@ -309,6 +422,7 @@ def run(offline: bool) -> Dict:
     out["_gate_errors"] = eval_gate(nbs, out, settings)
     eval_followups(nbs, out, settings)
     eval_answers(nbs, out, llm_factory, offline)
+    out["_local_misses"] = eval_local(nbs, out)
     if offline:
         out["_injection_failures"] = eval_injection(out, llm_factory)
     return out

@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.upload_limits import read_capped, too_big_reason
 from app.config import Settings
 from app.core.chats import LENGTHS, STYLES, ChatConfig, ChatRepo, preset_config
 from app.core.artifacts import ArtifactRepo
@@ -328,6 +329,7 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
         Each source is ingested by a background job; poll ``/jobs/{id}``."""
         store = notebook_store(nb_id)
         items = []  # (name, data, metadata, kind, mime)
+        too_big: List[SkippedSource] = []
         ctype = request.headers.get("content-type", "")
         if ctype.startswith("application/json"):
             try:
@@ -374,17 +376,21 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             for up in form.getlist("files"):
                 if not hasattr(up, "read"):
                     continue
-                data = await up.read()
+                data, size = await read_capped(up, settings.max_upload_bytes)
+                if data is None:
+                    too_big.append(SkippedSource(name=up.filename or "unnamed",
+                                                 reason=too_big_reason(size, settings.max_upload_mb)))
+                    continue
                 items.append((up.filename or "unnamed", data, meta, "file",
                               getattr(up, "content_type", "") or "", None))
         else:
             raise HTTPException(status_code=415,
                                 detail="Send multipart/form-data files or a JSON text source.")
-        if not items:
+        if not items and not too_big:
             raise HTTPException(status_code=400, detail="No sources were provided.")
 
         queued: List[QueuedSource] = []
-        skipped: List[SkippedSource] = []
+        skipped: List[SkippedSource] = list(too_big)
         for name, data, meta, kind, mime, title in items:
             ext = Path(name).suffix.lower()
             if ext not in SUPPORTED_EXTENSIONS:

@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.upload_limits import read_capped, too_big_reason
 from app.api_v2 import create_v2_router
 from app.config import get_settings
 from app.core.embedding import get_embedder
@@ -183,7 +184,7 @@ async def upload_documents(
     for upload in files:
         filename = upload.filename or "unnamed"
         try:
-            data = await upload.read()
+            data, size = await read_capped(upload, settings.max_upload_bytes)
         except Exception as exc:
             skipped.append(
                 {"name": filename, "reason": "Could not read: {}".format(exc)}
@@ -192,14 +193,10 @@ async def upload_documents(
         finally:
             await upload.close()
 
-        if len(data) > settings.max_upload_bytes:
+        if data is None:
             skipped.append(
-                {
-                    "name": filename,
-                    "reason": "File is {:.1f} MB; the limit is {} MB.".format(
-                        len(data) / 1024 / 1024, settings.max_upload_mb
-                    ),
-                }
+                {"name": filename,
+                 "reason": too_big_reason(size, settings.max_upload_mb)}
             )
             continue
 

@@ -376,7 +376,7 @@ install_meaning_model() {  # 0 = installed and verified offline
     rel="${line%%:*}"; want="${line##*:}"
     if [ -f "$MM_DIR/$rel" ] && [ "$(sha256_of "$MM_DIR/$rel")" = "$want" ]; then continue; fi
     say "    Downloading $rel (one time)..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$MM_DIR/$rel.part" \
+    curl -fL -# --retry 3 --retry-delay 2 --connect-timeout 20 -o "$MM_DIR/$rel.part" \
       "https://huggingface.co/$MM_REPO/resolve/$MM_REV/$rel" \
       || { warn "download of $rel failed."; rm -f "$MM_DIR/$rel.part"; return 1; }
     got="$(sha256_of "$MM_DIR/$rel.part")"
@@ -668,8 +668,8 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
     # Reworded questions (worded differently from the documents) must still get
     # a cited answer that says the right thing: "question|text the answer
     # must contain".
-    if [ "$HAS_ENGINE" = "1" ] && [ "$DO_SAMPLE" = "1" ] && [ "$SAMPLE_COUNT" != "0" ] \
-       && [ -f app/core/semantic.py ]; then
+    HAS_SAMPLES="$(curl -fsS "$BASE_URL/api/documents" | json_get 'int(any(x.get("name") == "cs1428_syllabus.md" for x in d) and any(x.get("name") == "returns_and_shipping.md" for x in d))' 2>/dev/null || echo 0)"
+    if [ "$HAS_ENGINE" = "1" ] && [ "$HAS_SAMPLES" = "1" ] && [ -f app/core/semantic.py ]; then
       PQS="Is ChatGPT allowed?|prohibited
 Where can I get free tutoring?|Tutoring Center"
       if [ "$EMB_BACKEND" = "onnx" ]; then

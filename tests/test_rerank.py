@@ -20,7 +20,13 @@ from app.core.rerank import load_reranker, reranker_dir, reset_reranker
 
 P = PRESETS["generic"]
 MODEL = Path(os.getenv("HSR_TEST_RERANKER_DIR", "") or reranker_dir())
-HAVE = (MODEL / "tokenizer.json").is_file()
+try:  # the model is useless without the runtime (e.g. py3.9 venvs without onnxruntime)
+    import onnxruntime  # noqa: F401
+    import tokenizers  # noqa: F401
+    HAVE_RT = True
+except ImportError:
+    HAVE_RT = False
+HAVE = HAVE_RT and (MODEL / "tokenizer.json").is_file()
 needs_model = pytest.mark.skipif(not HAVE, reason="no ONNX reranker installed")
 
 

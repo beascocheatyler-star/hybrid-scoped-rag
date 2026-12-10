@@ -730,14 +730,18 @@
         el.scopeSummary.title = `${data.retrieval.embedding_backend} · ${data.retrieval.embedding_dimensions}d · RRF k=${data.retrieval.rrf_k}`;
       }
 
-      if (data.llm_configured) {
+      if (data.llm_provider === "local") {
+        el.llmBadge.textContent = "local engine";
+        el.llmBadge.className = "badge ok";
+        el.llmBadge.title = "Built-in local answer engine: answers are quoted from your documents with citations. No AI service, no network.";
+      } else if (data.llm_configured) {
         el.llmBadge.textContent = data.model;
         el.llmBadge.className = "badge ok";
         el.llmBadge.title = `Connected to ${data.model}`;
       } else {
-        el.llmBadge.textContent = "no API key";
+        el.llmBadge.textContent = "answers off";
         el.llmBadge.className = "badge error";
-        el.llmBadge.title = "Set ANTHROPIC_API_KEY in your .env file.";
+        el.llmBadge.title = "LLM_PROVIDER=none: search only. Set LLM_PROVIDER=local (or a key) in .env to get answers.";
       }
 
       if (!history.length) showEmptyState();

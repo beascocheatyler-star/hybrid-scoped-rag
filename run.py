@@ -2,8 +2,8 @@
 """Start the server.
 
 A convenience wrapper so the project runs with `python run.py` and no uvicorn
-incantation. Checks configuration first and prints something useful if the key
-is missing, rather than failing later on the first question.
+incantation. Prints which answer engine is active: the built-in local engine
+(the default with no key: no AI service, no network) or a configured model.
 """
 
 from __future__ import annotations
@@ -35,20 +35,22 @@ def main() -> int:
 
     print("\n  Scoped Document Chatbot")
     print("  " + "-" * 40)
-    print("  Model:      {}".format(settings.model))
     print("  Data dir:   {}".format(settings.data_dir))
     print("  Scope floor:{:.2f}".format(settings.relevance_floor))
 
-    if settings.has_api_key:
-        print("  API key:    configured")
-    else:
-        print("  API key:    MISSING")
-        print()
-        print("  The app will start and you can upload documents, but questions")
-        print("  will fail until a key is set. To fix:")
-        print("      cp .env.example .env     then add your key to .env")
-        print("  Get a key at https://console.anthropic.com/settings/keys")
+    from app.core.llm import provider_name
 
+    provider = provider_name(settings)
+    if provider == "local":
+        print("  Answers:    built-in local engine (no AI service, no network)")
+        print("              Set ANTHROPIC_API_KEY or LLM_PROVIDER=openai to use a model instead.")
+    elif provider == "none":
+        print("  Answers:    OFF (LLM_PROVIDER=none) - search and scope checks only")
+    elif provider == "openai":
+        print("  Answers:    {} via {}".format(settings.model, settings.openai_base_url or "(OPENAI_BASE_URL unset)"))
+    else:
+        print("  Answers:    {} via Anthropic ({})".format(
+            settings.model, "API key configured" if settings.has_api_key else "API key MISSING"))
     print()
     print("  → http://{}:{}".format(
         "localhost" if args.host in {"127.0.0.1", "0.0.0.0"} else args.host, args.port

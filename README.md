@@ -29,15 +29,23 @@ python run.py                     # notebook UI at http://localhost:8000 (classi
 
 ### Run fully local on a Mac (one command)
 
-`hsr-local-setup.sh` (see the PR / release notes for the script) checks for
-Python 3.9+, clones the repo, creates a virtualenv, installs the pinned
-requirements, writes a `.env` with `LLM_PROVIDER=local` and
-`EMBEDDING_BACKEND=hashing`, runs a self-test that asks a real question and
-expects a cited answer, and leaves a `start-local.sh` launcher:
+[`scripts/hsr-local-setup.sh`](scripts/hsr-local-setup.sh) checks for Python
+3.9–3.13, clones the repo into `~/hybrid-scoped-rag`, creates a virtualenv,
+installs the pinned requirements (the only step that needs the internet),
+writes a `.env` with `LLM_PROVIDER=local` and `EMBEDDING_BACKEND=hashing`,
+loads the example documents, runs a self-test that asks a real question and
+expects HTTP 200 with a cited answer, and starts the app. Paste this into
+Terminal:
 
 ```bash
-bash hsr-local-setup.sh          # then: ~/hybrid-scoped-rag/start-local.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/beascocheatyler-star/hybrid-scoped-rag/main/scripts/hsr-local-setup.sh)
 ```
+
+Later, start it with `~/hybrid-scoped-rag/start-local.sh`. Re-running the
+script is safe (it fast-forwards, reuses the venv, and keeps your data). Until
+the local engine is merged into `main`, the script picks the
+`feat/local-engine` branch by itself (and fetch the script from that branch
+by replacing `main` in the URL).
 
 Or by hand, from a clone:
 

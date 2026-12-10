@@ -309,6 +309,7 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
     n_cit = n_ok = 0
     rows = load("retrieval.jsonl")
     ok = span = gold = 0
+    by_kind: Dict[str, List[int]] = {}
     for r in rows:
         store = nbs[r["notebook"]]
         ans = ask(store, r["question"])
@@ -316,6 +317,7 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
         n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
         a = answered(ans)
         ok += a
+        by_kind.setdefault(r["kind"], []).append(1 if a else 0)
         s_hit = a and _states(ans.text, r["relevant_spans"])
         span += s_hit
         g = False
@@ -335,6 +337,8 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
     out["local_answer_rate"] = ok / len(rows) if rows else None
     out["local_span_recall"] = span / len(rows) if rows else None
     out["local_gold_cited"] = gold / len(rows) if rows else None
+    for kind, vals in sorted(by_kind.items()):
+        out["_local_answer_rate_{}".format(kind)] = sum(vals) / len(vals)
 
     facts = facts_hit = 0
     for r in load("answers.jsonl"):

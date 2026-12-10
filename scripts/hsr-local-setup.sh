@@ -852,7 +852,10 @@ SAMPLE_COUNT=0
 if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
   step "Self-test (temporary server, then it is stopped)"
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hsr-setup.XXXXXX")"
-  "$VPY" -m uvicorn app.main:app --host "$CHECK_HOST" --port "$PORT" --log-level warning \
+  # The self-test server alone gets a long model timeout: the first answer from a
+  # model that is still loading on a slow CPU can take minutes. (Your normal
+  # start-local.sh keeps the app's own default.)
+  OLLAMA_TIMEOUT="${OLLAMA_TIMEOUT:-420}" "$VPY" -m uvicorn app.main:app --host "$CHECK_HOST" --port "$PORT" --log-level warning \
     > "$TMP_DIR/server.log" 2>&1 &
   SRV_PID=$!
   if ! wait_for_health; then
@@ -940,10 +943,14 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
         Q='{"message":"What is this document about?"}'
       fi
       if [ "$LLM_PROV" = "ollama" ]; then
+        # The only hard failures for --ai: Ollama unreachable or the model missing.
+        curl -fsS --max-time 10 "http://$OLLAMA_ADDR/api/tags" >/dev/null 2>&1 \
+          || die "--ai: Ollama is not reachable at http://$OLLAMA_ADDR. Start it ('ollama serve') and re-run."
+        has_model "$OLLAMA_MODEL" || die "--ai: model $OLLAMA_MODEL is not downloaded. Run: ollama pull $OLLAMA_MODEL"
         # Load the model into memory first so the timed checks below measure answers.
         say "    Loading $OLLAMA_MODEL into memory (first time can take a minute)..."
-        curl -fsS --max-time 600 -d "{\"model\":\"$OLLAMA_MODEL\",\"prompt\":\"\",\"keep_alive\":\"30m\"}" \
-          "http://$OLLAMA_ADDR/api/generate" >/dev/null 2>&1 || warn "could not pre-load $OLLAMA_MODEL"
+        curl -fsS --max-time 900 -d "{\"model\":\"$OLLAMA_MODEL\",\"prompt\":\"\",\"keep_alive\":\"30m\"}" \
+          "http://$OLLAMA_ADDR/api/generate" >/dev/null 2>&1 || warn "could not pre-load $OLLAMA_MODEL within 15 min (slow machine?); the first answer may be slow"
       fi
       CHAT_CODE="$(curl -s -o "$TMP_DIR/chat.json" -w '%{http_code}' --max-time 300 \
         -H 'Content-Type: application/json' -d "$Q" "$BASE_URL/api/chat" || true)"

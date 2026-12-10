@@ -665,27 +665,30 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
         warn "your documents did not answer the test question (that is fine): $(json_get 'd["decision"]' < "$TMP_DIR/chat.json")"
       fi
     fi
-    # Reworded questions (none of their key words are in the documents' text)
-    # must still get a cited answer from the sample documents.
+    # Reworded questions (worded differently from the documents) must still get
+    # a cited answer that says the right thing: "question|text the answer
+    # must contain".
     if [ "$HAS_ENGINE" = "1" ] && [ "$DO_SAMPLE" = "1" ] && [ "$SAMPLE_COUNT" != "0" ] \
        && [ -f app/core/semantic.py ]; then
-      PQS="What if my code won't build?"
+      PQS="Is ChatGPT allowed?|prohibited
+Where can I get free tutoring?|Tutoring Center"
       if [ "$EMB_BACKEND" = "onnx" ]; then
         PQS="$PQS
-¿Cuándo es el examen final?"
+¿Cuándo es el examen final?|May 11"
       fi
-      while IFS= read -r PQ; do
-        [ -n "$PQ" ] || continue
+      while IFS= read -r PLINE; do
+        [ -n "$PLINE" ] || continue
+        PQ="${PLINE%%|*}"; PWANT="${PLINE##*|}"
         PBODY="$("$VPY" -c 'import json,sys; print(json.dumps({"message": sys.argv[1]}))' "$PQ")"
         P_CODE="$(curl -s -o "$TMP_DIR/para.json" -w '%{http_code}' --max-time 60 \
           -H 'Content-Type: application/json' -d "$PBODY" "$BASE_URL/api/chat" || true)"
         [ "$P_CODE" = "200" ] || die "reworded question returned HTTP $P_CODE"
-        P_OK="$(json_get 'int(d.get("in_scope") is True and len(d.get("citations") or []) > 0 and "[" in d.get("answer",""))' < "$TMP_DIR/para.json")"
+        P_OK="$(json_get "int(d.get('in_scope') is True and len(d.get('citations') or []) > 0 and '[' in d.get('answer','') and $("$VPY" -c 'import sys;print(repr(sys.argv[1]))' "$PWANT") in d.get('answer',''))" < "$TMP_DIR/para.json")"
         if [ "$P_OK" = "1" ]; then
           ok "reworded question answered with citations: \"$PQ\""
           json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/para.json"
         else
-          die "expected a cited answer to the reworded question \"$PQ\", got: $(head -c 300 "$TMP_DIR/para.json")"
+          die "expected a cited answer mentioning '$PWANT' to \"$PQ\", got: $(head -c 300 "$TMP_DIR/para.json")"
         fi
       done <<PQEOF
 $PQS

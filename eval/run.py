@@ -65,6 +65,8 @@ DIRECTION = {
     "local_false_answer": False,
     "local_false_decline": False,
     "local_heldout_gold_cited": True,
+    "local_mixed_gold_cited": True,
+    "local_mixed_wrong_answer": False,
     "recall@6_heldout": True,
 }
 # Wall-clock and prompt size depend on the machine/corpus; reported, not gated.
@@ -103,6 +105,12 @@ def build_notebooks() -> Dict[str, "NotebookStore"]:
         "support": [("returns_and_shipping.md", sup, None)],
         "both": [("cs1428_syllabus.md", syl, {"course": "cs1428"}),
                  ("returns_and_shipping.md", sup, {"dept": "support"})],
+        # All five documents in one notebook, as the setup script's sample
+        # library is: answers must come from the right document.
+        "all": [("cs1428_syllabus.md", syl, None), ("returns_and_shipping.md", sup, None),
+                ("us_constitution.md", (pd / "us_constitution.md").read_bytes(), None),
+                ("faraday_candle_lecture1.md", (pd / "faraday_candle_lecture1.md").read_bytes(), None),
+                ("darwin_origin_ch3.md", (pd / "darwin_origin_ch3.md").read_bytes(), None)],
     }
     out = {}
     for name, docs in spec.items():
@@ -358,6 +366,31 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
     # A paraphrase set written before the meaning-model work, never used to
     # tune it: the honest estimate for paraphrased questions.
     out["local_heldout_gold_cited"] = sum(v[1] for v in hv) / len(hv) if hv else None
+
+    # Mixed notebook: the same questions against all five documents at once.
+    if "all" in nbs:
+        mixed: Dict[str, List[Tuple[int, int]]] = {}
+        for r in rows + heldout:
+            if r["notebook"] == "both" or r.get("scope"):
+                continue
+            ans = ask(nbs["all"], r["question"])
+            a = answered(ans)
+            g = False
+            for c in ans.verified_citations:
+                if c["weak"]:
+                    continue
+                ch = nbs["all"].index.chunk_at(c["source_id"], c["position"])
+                if ch is not None and M.span_in(ch.text, r["relevant_spans"]):
+                    g = True
+                    break
+            mixed.setdefault(r["kind"], []).append((int(a), int(g)))
+        allv = [v for vals in mixed.values() for v in vals]
+        out["local_mixed_gold_cited"] = sum(v[1] for v in allv) / len(allv) if allv else None
+        out["local_mixed_wrong_answer"] = (sum(1 for v in allv if v[0] and not v[1]) / len(allv)
+                                           if allv else None)
+        out["_local_mixed"] = ", ".join("{} {}/{} gold ({} answered)".format(
+            k, sum(v[1] for v in vals), len(vals), sum(v[0] for v in vals))
+            for k, vals in sorted(mixed.items()))
 
     facts = facts_hit = 0
     for r in load("answers.jsonl"):

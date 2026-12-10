@@ -188,7 +188,7 @@ def test_embedder_change_reembeds_and_persists(tmp_path):
     st = s2.registry.default_store()
     assert all(len(c.embedding) == 64 for c in st.index._chunks)
     sigs = {r[0] for r in s2.db.all("SELECT embedder_signature FROM chunk_vectors")}
-    assert sigs == {"hashing:128", "hashing:64"}
+    assert sigs == {"hashing:128:v2", "hashing:64:v2"}
     s2.close()
 
 

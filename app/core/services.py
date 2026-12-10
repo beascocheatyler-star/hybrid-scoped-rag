@@ -53,7 +53,12 @@ def apply_calibration(settings: Settings, db: Database, embedder: Embedder) -> O
             settings.dense_rescue_floor = float(row["dense_rescue_floor"])
         return dict(row)
     if not embedder.name.startswith("hashing") and "DENSE_RESCUE_FLOOR" not in os.environ:
-        settings.dense_rescue_floor = 1.0
+        # A floor measured for this exact model ships with the code
+        # (embedding.MEASURED_RESCUE_FLOORS); anything else stays disabled.
+        measured = getattr(embedder, "rescue_floor", None)
+        settings.dense_rescue_floor = float(measured) if measured is not None else 1.0
+    if "DENSE_RESCUE_TOP_N" not in os.environ:
+        settings.dense_rescue_top_n = int(getattr(embedder, "rescue_top_n", 1) or 1)
     return None
 
 
@@ -70,6 +75,8 @@ def build_services(settings: Settings, embedder: Embedder, recover_jobs: bool = 
         rrf_k=settings.rrf_k,
         lexical_weight=settings.lexical_weight,
         dense_weight=settings.dense_weight,
+        semantic_weight=settings.semantic_weight,
+        query_expansion=settings.query_expansion,
         max_sources=settings.max_sources_per_notebook,
         max_source_words=settings.max_source_words,
     )

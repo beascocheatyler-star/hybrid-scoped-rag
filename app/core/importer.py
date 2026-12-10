@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.core.db import Database, pack_vector, utcnow
-from app.core.embedding import Embedder
+from app.core.embedding import Embedder, vector_signature
 from app.core.notebooks import DEFAULT_NOTEBOOK_ID, NotebookRegistry
 from app.core.store import DocumentStore
 
@@ -61,7 +61,7 @@ def import_legacy(
     with tempfile.TemporaryDirectory(prefix="hsr-import-") as tmp:
         shutil.copy2(corpus, Path(tmp) / "corpus.json")
         legacy = DocumentStore(data_dir=Path(tmp), embedder=embedder)
-        sig = "{}:{}".format(embedder.name, embedder.dimensions)
+        sig = vector_signature(embedder)
         chunks_by_doc: Dict[str, list] = {}
         for ch in legacy.index._chunks:
             chunks_by_doc.setdefault(ch.doc_id, []).append(ch)

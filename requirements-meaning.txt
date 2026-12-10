@@ -1,0 +1,8 @@
+# Optional neural meaning model (EMBEDDING_BACKEND=onnx), installed by
+# scripts/hsr-local-setup.sh --meaning-model. Runs a small multilingual
+# sentence-embedding model locally with onnxruntime: no torch, and no network
+# after the one-time model download into models/meaning/.
+# onnxruntime has no wheels for Python 3.9 beyond 1.19; use Python 3.10+.
+-r requirements.txt
+onnxruntime>=1.17
+tokenizers>=0.15

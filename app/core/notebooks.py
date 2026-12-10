@@ -25,7 +25,7 @@ from typing import Callable, Dict, List, Optional
 
 from app.core.chunking import chunk_spans
 from app.core.db import Database, pack_vector, unpack_vector, utcnow
-from app.core.embedding import Embedder
+from app.core.embedding import Embedder, vector_signature
 from app.core.extract import ExtractionError, extract_doc, kind_for
 from app.core.fetch import check_url, fetch_bytes, page_to_doc, youtube_doc, youtube_id
 from app.core.metadata import ScopeFilter, collect_facets, normalize_metadata
@@ -153,6 +153,8 @@ class NotebookStore:
         rrf_k: int = RRF_K_DEFAULT,
         lexical_weight: float = 1.0,
         dense_weight: float = 1.0,
+        semantic_weight: float = 1.0,
+        query_expansion: bool = True,
         max_sources: int = 50,
         max_source_words: int = 500_000,
     ):
@@ -167,7 +169,12 @@ class NotebookStore:
         self.index = HybridIndex(
             embedder=embedder, rrf_k=rrf_k,
             lexical_weight=lexical_weight, dense_weight=dense_weight,
+            semantic_weight=semantic_weight,
         )
+        # The meaning model is derived from the chunks; cache it next to the
+        # notebook's sources, keyed by a fingerprint of its chunk ids.
+        self.index.semantic_cache = self.data_dir / "notebooks" / notebook_id / "semantic.npz"
+        self.index.expand_queries = bool(query_expansion)
         self._lock = threading.RLock()
         self._docs: Dict[str, Document] = {}
         self._load()
@@ -176,7 +183,7 @@ class NotebookStore:
 
     @property
     def _embedding_signature(self) -> str:
-        return "{}:{}".format(self.embedder.name, self.embedder.dimensions)
+        return vector_signature(self.embedder)
 
     @property
     def notebook_dir(self) -> Path:

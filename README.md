@@ -8,9 +8,13 @@ A retrieval-augmented chatbot with two properties most RAG demos skip:
 2. **Scoped retrieval.** Metadata filters are applied **before** scoring, so
    the assistant can only ever see the slice of the corpus you allow.
 
-It runs with **no API key, no network, and no model download**. Retrieval,
-scoping, and the out-of-scope gate are entirely local. A key is only needed for
-the final answer-writing step.
+It runs with **no API key, no network, and no model download** — including
+the answers. Retrieval, scoping, the out-of-scope gate *and* answer writing are
+entirely local: with no key set, a built-in extractive answer engine
+(`app/core/local_llm.py`, pure Python) quotes the best sentences from your
+sources with verified `[n]` citations, and declines when they don't hold the
+answer. An Anthropic key or an OpenAI-compatible server (Ollama, vLLM) is
+optional and only changes who writes the prose.
 
 ```bash
 git clone https://github.com/beascocheatyler-star/hybrid-scoped-rag.git
@@ -19,9 +23,77 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python scripts/demo_hybrid.py     # guided tour, no key required
-pytest                            # 583 tests, all offline
+pytest                            # 670+ tests, all offline
 python run.py                     # notebook UI at http://localhost:8000 (classic UI at /classic)
 ```
+
+### Run fully local on a Mac (one command)
+
+[`scripts/hsr-local-setup.sh`](scripts/hsr-local-setup.sh) checks for Python
+3.9–3.13, clones the repo into `~/hybrid-scoped-rag`, creates a virtualenv,
+installs the pinned requirements (the only step that needs the internet),
+writes a `.env` with `LLM_PROVIDER=local` and `EMBEDDING_BACKEND=hashing`,
+loads the example documents, runs a self-test that asks a real question and
+expects HTTP 200 with a cited answer, and starts the app. Paste this into
+Terminal:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/beascocheatyler-star/hybrid-scoped-rag/main/scripts/hsr-local-setup.sh)
+```
+
+Later, start it with `~/hybrid-scoped-rag/start-local.sh`. Re-running the
+script is safe (it fast-forwards, reuses the venv, and keeps your data). Until
+the local engine is merged into `main`, the script picks the
+`feat/local-engine` branch by itself (and fetch the script from that branch
+by replacing `main` in the URL).
+
+Or by hand, from a clone:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+LLM_PROVIDER=local EMBEDDING_BACKEND=hashing python run.py
+```
+
+Nothing in that path contacts a server: no AI service, no model download, no
+telemetry.
+
+**Meaning model.** A built-in meaning model (LSA trained on each notebook's own
+text, plus query expansion) is always on and downloads nothing. For questions
+in other languages or with very different wording, add the optional neural
+model: run the setup script with `--meaning-model` (Python 3.10+, one ~130 MB
+download with pinned sha256 checks, then fully offline). See
+[`docs/meaning-model.md`](docs/meaning-model.md) for how it works and the
+measured gains (recall@6 0.872 → 0.896 built-in → 0.960 neural; non-English
+questions answered 0/15 → 5/15 with the neural model; no rise in false-accept). `GET /api/status` reports `"llm_provider": "local"` and the answer
+engine in use.
+
+### How the local answer engine works
+
+1. The scope gate decides first, exactly as with a hosted model: off-topic
+   questions are refused before any answer is written.
+2. The question is typed (definition, how many/much/long, when, who, where,
+   why, how-to, list, yes/no, compare).
+3. Every sentence of the retrieved passages is scored: idf-weighted coverage
+   of the question's words (with light stemming and a small hand-written
+   thesaurus), BM25, hashing-embedding cosine, the passage's retrieval rank,
+   its section heading, field labels ("Instructor: ..."), and a bonus for the
+   kind of fact the question wants (a figure, a date, a name, a place).
+4. MMR picks a few diverse, non-duplicate sentences; a sentence from another
+   document must match as well as the best one.
+5. The answer quotes them in reading order with `[n]` markers, and the same
+   citation verifier used for hosted models checks every one.
+6. If no sentence covers enough of the question, or the gate was unsure and
+   the best sentence lacks a key word, it says so instead of guessing.
+
+Measured on the bundled eval (`python -m eval.run --offline`): all 80 lexical
+retrieval questions get a cited answer that cites the gold passage and states
+the gold fact; 7 of 30 paraphrased questions and 0 of 15 non-English
+questions do (8/30 and 5/15 with the optional neural meaning model). 100% of shown citations are supported, none of the 82 off-topic
+gate questions gets an answer (the gate alone lets 17% through as borderline;
+the engine declines them), and 9.8% of the answerable gate questions are
+declined. It quotes rather than
+paraphrases, cannot translate, and cannot combine facts across sentences.
 
 ---
 
@@ -158,6 +230,19 @@ raising the floor must never make the bot answer *more* questions.
 
 ## Honest limitations
 
+- **The local answer engine quotes; it does not write.** Answers are the
+  source's own sentences, so they can read choppy, cannot combine two facts
+  into one sentence, and cannot answer in a language the sources aren't in.
+  Paraphrased questions that share few words with the source are declined
+  more often than a hosted model would (gold fact stated — lexical: 80/80;
+  paraphrases: 7/30 built-in, 8/30 neural; non-English: 0/15 built-in,
+  5/15 with the optional neural meaning model). Audio/video overviews, OCR and transcription
+  need models and are not part of the local engine.
+
+- **The built-in meaning model is small.** LSA learns from the notebook
+  itself, so on a few pages its neighbours are noisy and its gain is modest;
+  the neural model is opt-in and has not been run on a Mac
+  (`docs/meaning-model.md`).
 - **The default embedder is not semantic.** `HashingEmbedder` scores character
   n-gram overlap. It buys robustness to spelling and morphology
   (`enrolment`/`enrollment`, `syllabus`/`syllabi`) which BM25 cannot do at all,
@@ -281,9 +366,10 @@ All optional; every value has a working default.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Only needed to generate answers |
+| `LLM_PROVIDER` | `auto` | `auto` (Anthropic if a key is set, OpenAI-compatible if `OPENAI_BASE_URL` is set, else `local`), `local` (built-in engine, no AI service), `anthropic`, `openai` (Ollama, vLLM), or `none` (answers off, chat returns 503) |
+| `ANTHROPIC_API_KEY` | — | Optional: a hosted model writes the answers |
 | `MODEL` | `claude-opus-5-5` | Generation model (per-task: `MODEL_CHAT`, `MODEL_REWRITE`, `MODEL_STUDIO`, `MODEL_JUDGE`) |
-| `LLM_PROVIDER` | `anthropic` | or `openai` for any OpenAI-compatible server (Ollama, vLLM); set `OPENAI_BASE_URL` |
+| `OPENAI_BASE_URL` | — | For `LLM_PROVIDER=openai` |
 | `MAX_UPLOAD_MB` / `MAX_SOURCE_WORDS` | `200` / `500000` | Per-source limits |
 | `SOURCE_GUIDES` | `true` | Summary, topics and questions per source |
 | `EMBEDDING_DIMENSIONS` | `1024` | Hashing embedder width |
@@ -291,12 +377,17 @@ All optional; every value has a working default.
 | `LEXICAL_WEIGHT` | `1.0` | Set `0` to disable BM25 |
 | `DENSE_WEIGHT` | `1.0` | Set `0` to disable vectors |
 | `RELEVANCE_FLOOR` | `0.42` | Below this, refuse (or a measured row in `calibrations`) |
-| `EMBEDDING_BACKEND` | `auto` | sentence-transformers if installed, else hashing |
+| `EMBEDDING_BACKEND` | `hashing` | `hashing` never downloads anything; `onnx` uses the local neural meaning model in `EMBEDDING_MODEL_DIR` (never downloads); `auto` uses sentence-transformers if installed (downloads a model on first use) |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | e.g. `intfloat/multilingual-e5-small` for multilingual |
 | `QUERY_REWRITE` | `heuristic` | Follow-up condensation: `heuristic`, `llm` or `off` |
 | `MULTI_QUERY` / `RERANKER` | `false` / `off` | Context-only improvements; never change the gate |
 | `LONG_CONTEXT_TOKEN_BUDGET` | `0` | Pass all in-scope chunks when they fit (off by default: cost) |
 | `DENSE_RESCUE_FLOOR` | `0.36` | `1.0` disables rescue |
+| `DENSE_RESCUE_TOP_N` | `1` | Dense rescue uses the mean of the top-n scores (the neural model sets 2) |
+| `SEMANTIC_WEIGHT` | `1.0` | Weight of the built-in meaning model (LSA) in fusion; `0` turns it off |
+| `QUERY_EXPANSION` | `true` | Swap words absent from the notebook for inflections/synonyms it contains |
+| `EXPANSION_RESCUE_FLOOR` | `0.50` | Expanded relevance that lifts a question to `borderline` |
+| `EMBEDDING_MODEL_DIR` | `models/meaning` | Local ONNX model for `EMBEDDING_BACKEND=onnx` (the optional neural meaning model) |
 | `TOP_K` | `6` | Passages per answer |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1200` / `200` | Characters |
 | `DATA_DIR` | `./data` | SQLite database (`hsr.sqlite3`) and stored originals |

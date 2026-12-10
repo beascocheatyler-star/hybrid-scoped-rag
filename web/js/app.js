@@ -220,14 +220,29 @@ function renderFacets(facets) {
 
 function selection() {
   const ready = state.sources.filter((s) => s.status === "ready");
-  const ids = ready.length && state.selected.size === ready.length ? null : [...state.selected];
+  // null = every source. [] = the user unticked everything; the server refuses
+  // that as EMPTY_SCOPE (it no longer means "all"), and ask() stops before
+  // sending it. With no ready sources yet, send null so the server can say
+  // "no sources" rather than "nothing selected".
+  const ids = !ready.length || state.selected.size === ready.length ? null : [...state.selected];
   const scope = {};
   for (const [k, set] of state.scope) scope[k] = [...set];
   return { source_ids: ids, scope: Object.keys(scope).length ? scope : null };
 }
 
+function nothingSelected(sel) {
+  return Array.isArray(sel.source_ids) && sel.source_ids.length === 0;
+}
+
 function updateScopeLine() {
   const sel = selection();
+  const none = nothingSelected(sel);
+  $("scope-line").classList.toggle("warn", none);
+  $("send").disabled = none;
+  if (none) {
+    $("scope-line").textContent = "No sources selected. Select at least one source to ask a question.";
+    return;
+  }
   const n = sel.source_ids ? sel.source_ids.length : state.sources.filter((s) => s.status === "ready").length;
   const parts = [n + (n === 1 ? " source" : " sources") + " selected"];
   if (sel.scope) parts.push("filter: " + Object.entries(sel.scope).map(([k, v]) => k + "=" + v.join("|")).join(", "));
@@ -495,6 +510,7 @@ $("stop").addEventListener("click", () => { if (state.abort) state.abort.abort()
 async function ask(text) {
   text = (text || "").trim();
   if (!text || state.abort) return;
+  if (nothingSelected(selection())) { updateScopeLine(); return; }
   selectTab("chat");
   const box = $("messages");
   const userNode = messageNode({ role: "user", content: text });

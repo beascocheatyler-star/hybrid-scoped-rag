@@ -46,10 +46,32 @@ _SMALL_TALK = re.compile(
 
 # Questions about the bot's own remit, which it should answer from its persona
 # and document list rather than from retrieved passages.
+#
+# META skips the relevance gate, so the pattern must match the WHOLE question,
+# not a phrase inside it. An unanchored search let "What do you know about the
+# Super Bowl?" and "How do you work out the Super Bowl point spread?" through to
+# the LLM as META. Only a pure meta question, optionally wrapped in a greeting
+# or politeness word and trailing punctuation, matches; anything with its own
+# subject goes through retrieval and the gate like every other question.
+_META_PREFIX = r"(?:(?:hi|hey|hello|ok(?:ay)?|so|well|um|please)\b[\s,!.]*)*"
+_META_CORE = (
+    r"(?:"
+    r"what\s+(?:else\s+)?(?:can|could|do)\s+you\s+"
+    r"(?:do|answer|cover|help(?:\s+me)?(?:\s+with)?)"
+    r"|how\s+can\s+you\s+help(?:\s+me)?"
+    r"|who\s+are\s+you|what\s+are\s+you"
+    r"|what\s+(?:documents|docs|files|sources|topics|subjects)"
+    r"(?:\s+(?:do\s+you\s+(?:have|know(?:\s+about)?|cover|use)"
+    r"|are\s+(?:you\s+using|loaded|available)"
+    r"|can\s+you\s+(?:answer(?:\s+questions)?\s+(?:on|about)|help\s+with|cover)))?"
+    r"|what\s+do\s+you\s+know"
+    r"|how\s+do\s+you\s+work"
+    r"|what(?:\s+is|'s)\s+your\s+(?:scope|purpose)"
+    r")"
+)
+_META_SUFFIX = r"(?:[\s,]+(?:please|here|exactly|for\s+me|today))?"
 _META_PATTERNS = re.compile(
-    r"\b(what (can|do) you (do|help|answer)|who are you|what are you|"
-    r"what documents|what do you know|what topics|how do you work|"
-    r"what is your (scope|purpose))\b",
+    r"^\s*" + _META_PREFIX + _META_CORE + _META_SUFFIX + r"[\s?!.]*$",
     re.IGNORECASE,
 )
 
@@ -112,6 +134,10 @@ CONFIDENT_RELEVANCE = 0.50
 # much wider and wants a substantially higher floor (~0.5); re-run the script
 # after switching backends. Set DENSE_RESCUE_FLOOR=1.0 to disable rescue.
 DENSE_RESCUE_FLOOR = 0.36
+# Expansion rescue (see Settings.expansion_rescue_floor and
+# docs/meaning-model.md): the best hit's relevance recomputed after swapping
+# question words for inflections/synonyms the notebook uses.
+EXPANSION_RESCUE_FLOOR = 0.50
 
 
 class ScopeDecision:
@@ -143,6 +169,8 @@ class ScopeResult:
     # clearest demonstration that hybrid retrieval is doing something BM25
     # could not.
     rescued_by_dense: bool = False
+    # Set when query expansion (inflections + bundled synonyms) lifted it.
+    rescued_by_expansion: bool = False
     scope_description: str = ""
 
     @property
@@ -199,6 +227,8 @@ def classify(
     scope: Optional[ScopeFilter] = None,
     scope_matched_documents: Optional[int] = None,
     dense_rescue_floor: float = DENSE_RESCUE_FLOOR,
+    expansion_rescue_floor: float = EXPANSION_RESCUE_FLOOR,
+    dense_rescue_top_n: int = 1,
 ) -> ScopeResult:
     """Decide whether ``question`` may be answered from the scoped corpus."""
     # The gate reads the hit with the strongest *lexical* evidence among the
@@ -211,6 +241,12 @@ def classify(
     best = relevance(best_hit)
     coverage = best_hit.coverage if best_hit else 0.0
     best_dense = max((h.dense_score for h in hits), default=0.0)
+    # Rescue signal: the mean of the top-n dense similarities. n=1 (hashing)
+    # is the best match, as always; a neural model uses n=2, so one stray
+    # high-similarity chunk cannot rescue an off-topic question alone.
+    top_dense = sorted((h.dense_score for h in hits), reverse=True)[:max(1, dense_rescue_top_n)]
+    rescue_dense = (sum(top_dense) / max(1, dense_rescue_top_n)) if top_dense else 0.0
+    best_expanded = max((h.expanded_relevance for h in hits), default=0.0)
     scope_description = scope.describe() if scope and not scope.is_empty else ""
 
     if corpus_empty:
@@ -244,7 +280,7 @@ def classify(
             scope_description=scope_description,
         )
 
-    if _META_PATTERNS.search(question):
+    if _META_PATTERNS.match(question):
         return ScopeResult(
             decision=ScopeDecision.META,
             hits=hits[:3],
@@ -276,7 +312,7 @@ def classify(
         # the floor would make the bot answer things a lower floor refused.
         # The floor must stay monotonic: higher floor, never more answers.
         rescue_allowed = relevance_floor <= CONFIDENT_RELEVANCE
-        if hits and rescue_allowed and best_dense >= dense_rescue_floor:
+        if hits and rescue_allowed and rescue_dense >= dense_rescue_floor:
             return ScopeResult(
                 decision=ScopeDecision.BORDERLINE,
                 hits=hits,
@@ -291,6 +327,26 @@ def classify(
                     "{:.3f} — the wording differs from the source. Asking the "
                     "model to verify the context before answering.".format(
                         best, relevance_floor, best_dense, dense_rescue_floor
+                    )
+                ),
+            )
+        if hits and rescue_allowed and best_expanded >= expansion_rescue_floor:
+            swaps = ", ".join("{}→{}".format(a, b) for a, b in hits[0].expansions)
+            return ScopeResult(
+                decision=ScopeDecision.BORDERLINE,
+                hits=hits,
+                best_score=best,
+                coverage=coverage,
+                dense_score=best_dense,
+                rescued_by_dense=False,
+                rescued_by_expansion=True,
+                scope_description=scope_description,
+                reason=(
+                    "Lexical relevance {:.3f} is below the floor of {:.3f}, but "
+                    "with the notebook's own word forms ({}) it is {:.3f}, at "
+                    "or above the expansion rescue threshold of {:.3f}. Asking "
+                    "the model to verify the context before answering.".format(
+                        best, relevance_floor, swaps, best_expanded, expansion_rescue_floor
                     )
                 ),
             )

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — local meaning model
+
+### Added
+- Built-in meaning model (`app/core/semantic.py`): per-notebook LSA over
+  sentence windows, fused as a third ranked list (`SEMANTIC_WEIGHT`), cached
+  per notebook, retrained on growth/removal. No download.
+- Query expansion (`QUERY_EXPANSION`) with an expansion rescue to
+  `borderline` (`EXPANSION_RESCUE_FLOOR` 0.50); the gate still decides on the
+  original words.
+- Optional neural meaning model: `OnnxEmbedder` (`EMBEDDING_BACKEND=onnx`,
+  `EMBEDDING_MODEL_DIR`), measured rescue floor 0.40 on the top-2 mean,
+  meaning path in the local engine; `requirements-meaning.txt`.
+- Setup script `--meaning-model` / `--no-meaning-model`: pinned, sha256-checked
+  download, offline load check, reworded self-test questions.
+- Eval: held-out paraphrase set, mixed all-documents notebook metrics.
+
+### Fixed
+- Local engine: a stem match that only falls inside a proper name is not
+  evidence ("Comal Building" for a tutoring question).
+- Query expansion never swaps in generic words ("materials" for "textbook").
+
 ## Unreleased — M6: Studio artifacts and study tools
 
 ### Added

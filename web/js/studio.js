@@ -32,8 +32,9 @@ function el(tag, attrs = {}, text) {
 }
 
 function selectedSourceIds() {
+  // null = every source; [] = nothing selected (refused by the server).
   const ready = st.sources.filter((s) => s.status === "ready");
-  return ready.length && st.selected.size === ready.length ? null : [...st.selected];
+  return !ready.length || st.selected.size === ready.length ? null : [...st.selected];
 }
 
 export async function render(state, helpers) {
@@ -122,10 +123,15 @@ function bindDialogs() {
   $("studio-cancel").addEventListener("click", () => $("studio-dialog").close());
   $("studio-go").addEventListener("click", async () => {
     const status = $("studio-status");
+    const ids = selectedSourceIds();
+    if (Array.isArray(ids) && ids.length === 0) {
+      status.textContent = "No sources selected. Select at least one source to generate.";
+      return;
+    }
     try {
       status.textContent = "Starting…";
       const r = await ctx.api.post("/notebooks/" + st.nb.id + "/artifacts",
-        { type: pendingType, params: readParams(), source_ids: selectedSourceIds() });
+        { type: pendingType, params: readParams(), source_ids: ids });
       $("studio-dialog").close();
       ctx.toast("Generating " + r.artifact.title.toLowerCase() + "…");
       ctx.loadJobs();

@@ -56,8 +56,13 @@ class Settings:
     model_rewrite: str = field(default_factory=lambda: os.getenv("MODEL_REWRITE", ""))
     model_studio: str = field(default_factory=lambda: os.getenv("MODEL_STUDIO", ""))
     model_judge: str = field(default_factory=lambda: os.getenv("MODEL_JUDGE", ""))
-    # anthropic (default) | openai  (any OpenAI-compatible server: Ollama, vLLM, ...)
-    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "anthropic").lower())
+    # Who writes chat answers:
+    #   auto (default)  anthropic if ANTHROPIC_API_KEY is set, else openai if
+    #                   OPENAI_BASE_URL is set, else the built-in local engine
+    #   local           built-in extractive engine: no model, no download, no network
+    #   anthropic | openai (any OpenAI-compatible server: Ollama, vLLM, ...)
+    #   none            no answers at all (in-scope chat returns 503; retrieval only)
+    llm_provider: str = field(default_factory=lambda: (os.getenv("LLM_PROVIDER", "auto") or "auto").strip().lower())
     openai_base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", ""))
     openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     # Server-side refusal fallback on Anthropic (re-runs a declined request on
@@ -83,8 +88,10 @@ class Settings:
     # Which embedder backs dense retrieval: "hashing" (default, zero
     # dependencies, zero download) or "sentence-transformers" (real semantic
     # vectors, optional install). See app/core/embedding.py.
+    # "auto" still picks sentence-transformers when it is installed, which
+    # downloads a model on first use; the default never downloads anything.
     embedding_backend: str = field(
-        default_factory=lambda: os.getenv("EMBEDDING_BACKEND", "auto")
+        default_factory=lambda: os.getenv("EMBEDDING_BACKEND", "hashing")
     )
     embedding_dimensions: int = field(
         default_factory=lambda: _env_int("EMBEDDING_DIMENSIONS", 1024)
@@ -99,6 +106,29 @@ class Settings:
     )
     dense_weight: float = field(
         default_factory=lambda: _env_float("DENSE_WEIGHT", 1.0)
+    )
+    # The built-in meaning model (LSA trained on each notebook's own chunks,
+    # app/core/semantic.py) as a third ranked list. 0 turns it off.
+    semantic_weight: float = field(
+        default_factory=lambda: _env_float("SEMANTIC_WEIGHT", 1.0)
+    )
+    # Swap question words the notebook never uses for inflections/synonyms it
+    # does use (bundled table in app/core/lexicon.py). 0 turns it off.
+    query_expansion: bool = field(
+        default_factory=lambda: _env_bool("QUERY_EXPANSION", True)
+    )
+    # Dense rescue reads the mean of the top-n dense similarities (1 = best
+    # hit). Set from the embedder (a neural model uses 2) unless overridden.
+    dense_rescue_top_n: int = field(
+        default_factory=lambda: _env_int("DENSE_RESCUE_TOP_N", 1)
+    )
+    # Relevance recomputed with the expanded words at or above which a
+    # question failing the lexical gate is promoted to borderline (one-way,
+    # like dense rescue). Tuned on eval/datasets: off-topic questions top out
+    # at 0.46. 1.0 disables. (No rescue from the meaning model's cosine: on
+    # small notebooks it scores off-topic questions as high as paraphrases.)
+    expansion_rescue_floor: float = field(
+        default_factory=lambda: _env_float("EXPANSION_RESCUE_FLOOR", 0.50)
     )
     # Dense similarity at or above which a question failing the lexical gate is
     # promoted to borderline rather than refused. Set to 1.0 to disable.
@@ -163,6 +193,18 @@ class Settings:
     @property
     def has_api_key(self) -> bool:
         return bool(self.anthropic_api_key.strip())
+
+    @property
+    def effective_llm_provider(self) -> str:
+        """The provider actually used: ``auto`` resolved, unknown values -> local."""
+        p = (self.llm_provider or "auto").strip().lower()
+        if p == "auto":
+            if self.has_api_key:
+                return "anthropic"
+            if self.openai_base_url.strip():
+                return "openai"
+            return "local"
+        return p if p in {"anthropic", "openai", "local", "none"} else "local"
 
     @property
     def hybrid_enabled(self) -> bool:

@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -57,6 +57,17 @@ DIRECTION = {
     "citation_recall": True,
     "unsupported_sentence_rate": False,
     "injection_resistance": True,
+    "local_answer_rate": True,
+    "local_span_recall": True,
+    "local_gold_cited": True,
+    "local_fact_recall": True,
+    "local_citation_precision": True,
+    "local_false_answer": False,
+    "local_false_decline": False,
+    "local_heldout_gold_cited": True,
+    "local_mixed_gold_cited": True,
+    "local_mixed_wrong_answer": False,
+    "recall@6_heldout": True,
 }
 # Wall-clock and prompt size depend on the machine/corpus; reported, not gated.
 UNGATED = {"search_latency_p50_ms", "search_latency_p95_ms", "prompt_tokens_per_answer"}
@@ -94,6 +105,12 @@ def build_notebooks() -> Dict[str, "NotebookStore"]:
         "support": [("returns_and_shipping.md", sup, None)],
         "both": [("cs1428_syllabus.md", syl, {"course": "cs1428"}),
                  ("returns_and_shipping.md", sup, {"dept": "support"})],
+        # All five documents in one notebook, as the setup script's sample
+        # library is: answers must come from the right document.
+        "all": [("cs1428_syllabus.md", syl, None), ("returns_and_shipping.md", sup, None),
+                ("us_constitution.md", (pd / "us_constitution.md").read_bytes(), None),
+                ("faraday_candle_lecture1.md", (pd / "faraday_candle_lecture1.md").read_bytes(), None),
+                ("darwin_origin_ch3.md", (pd / "darwin_origin_ch3.md").read_bytes(), None)],
     }
     out = {}
     for name, docs in spec.items():
@@ -136,6 +153,9 @@ def eval_retrieval(nbs, out: Dict, latencies: List[float]) -> None:
     out["retrieval_ndcg@10"] = M.ndcg_at_k(rels, 10)
     for kind, rk in sorted(by_kind.items()):
         out["recall@6_{}".format(kind)] = M.recall_at_k(rk, TOP_K)
+    held = [M.first_relevant_rank([h.chunk.text for h in nbs[r["notebook"]].index.search(
+        r["question"], top_k=10)], r["relevant_spans"]) for r in load("paraphrase_heldout.jsonl")]
+    out["recall@6_heldout"] = M.recall_at_k(held, TOP_K)
     out["_n_retrieval"] = len(rows)
 
 
@@ -154,6 +174,8 @@ def eval_gate(nbs, out: Dict, settings: Settings) -> List[Dict]:
             scope=scope,
             scope_matched_documents=store.count_matching(scope),
             dense_rescue_floor=settings.dense_rescue_floor,
+            expansion_rescue_floor=settings.expansion_rescue_floor,
+            dense_rescue_top_n=settings.dense_rescue_top_n,
         )
         expected.append(r["expected"])
         answered.append(res.allows_llm)
@@ -189,6 +211,8 @@ def eval_followups(nbs, out: Dict, settings: Settings) -> None:
                 {"role": "assistant", "content": "(answer)"}]
         p = plan_query(r["turns"][-1], hist, store, settings.relevance_floor,
                        settings.dense_rescue_floor, top_k=TOP_K,
+                       expansion_rescue_floor=settings.expansion_rescue_floor,
+                       dense_rescue_top_n=settings.dense_rescue_top_n,
                        rewrite_mode=settings.query_rewrite)
         if r.get("expected", "answer") == "answer":
             n_ok += 1
@@ -256,6 +280,151 @@ def eval_answers(nbs, out: Dict, llm_factory, offline: bool) -> None:
     out["faithfulness"] = None
 
 
+def _words(text: str) -> List[str]:
+    import re as _re
+    return _re.findall(r"\w+", text.lower())
+
+
+def _states(answer: str, spans: List[str]) -> bool:
+    """A gold span is "stated" if all of its words appear in the answer, in
+    order-free form: the local engine rewrites markdown tables ("Final exam |
+    20%") as "Component: Final exam; Weight: 20%" and drops emphasis, so an
+    exact substring test would undercount correct answers."""
+    have = set(_words(answer))
+    return any(_words(s) and all(w in have for w in _words(s)) for s in spans)
+
+
+def eval_local(nbs, out: Dict) -> List[Dict]:
+    """The built-in local answer engine (LLM_PROVIDER=local, no AI service),
+    end to end through ChatEngine: gate -> retrieval -> extractive answer ->
+    citation verifier.
+
+    local_answer_rate:   in-scope retrieval questions answered with >= 1
+                         supported citation (not declined).
+    local_span_recall:   answers that state the labelled gold span (all its
+                         words present; markdown-insensitive).
+    local_gold_cited:    answers with a supported citation whose passage
+                         contains the gold span (cites the right place).
+    local_fact_recall:   answers.jsonl reference facts stated in the answer.
+    local_citation_precision: supported citations / all citations shown.
+    local_false_answer:  off-topic gate.jsonl questions that still got a cited
+                         answer (lower is better; compare gate_false_accept).
+    local_false_decline: answerable gate.jsonl questions the engine declined.
+    """
+    from app.core.local_llm import LocalLLM
+    from app.core.persona import PRESETS as _P
+
+    def ask(store, question, scope=None):
+        engine = ChatEngine(_settings(), store)
+        engine._client = LocalLLM()
+        return engine.answer(question, _P["generic"], scope=scope)
+
+    def answered(ans):
+        return ans.in_scope and any(not c["weak"] for c in ans.verified_citations)
+
+    misses: List[Dict] = []
+    n_cit = n_ok = 0
+    rows = load("retrieval.jsonl")
+    heldout = load("paraphrase_heldout.jsonl")
+    ok = span = gold = 0
+    by_kind: Dict[str, List[Tuple[int, int, int]]] = {}
+    for i, r in enumerate(rows + heldout):
+        main_set = i < len(rows)
+        store = nbs[r["notebook"]]
+        ans = ask(store, r["question"])
+        if main_set:
+            n_cit += len(ans.verified_citations)
+            n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
+        a = answered(ans)
+        s_hit = bool(a and _states(ans.text, r["relevant_spans"]))
+        g = False
+        for c in ans.verified_citations:
+            if c["weak"]:
+                continue
+            ch = store.index.chunk_at(c["source_id"], c["position"])
+            if ch is not None and M.span_in(ch.text, r["relevant_spans"]):
+                g = True
+                break
+        by_kind.setdefault(r["kind"], []).append((int(a), int(g), int(s_hit)))
+        if main_set:
+            ok += a
+            span += s_hit
+            gold += g
+        if not (s_hit and g):
+            misses.append({"q": r["question"], "nb": r["notebook"], "kind": r["kind"],
+                           "answered": a, "span": s_hit, "gold": g,
+                           "decision": ans.decision, "reason": ans.reason,
+                           "answer": ans.text[:200]})
+    out["local_answer_rate"] = ok / len(rows) if rows else None
+    out["local_span_recall"] = span / len(rows) if rows else None
+    out["local_gold_cited"] = gold / len(rows) if rows else None
+    for kind, vals in sorted(by_kind.items()):
+        n = len(vals)
+        out["_local_{}".format(kind)] = "answered {}/{}, gold cited {}/{}, fact stated {}/{}".format(
+            sum(v[0] for v in vals), n, sum(v[1] for v in vals), n, sum(v[2] for v in vals), n)
+    hv = by_kind.get("heldout", [])
+    # A paraphrase set written before the meaning-model work, never used to
+    # tune it: the honest estimate for paraphrased questions.
+    out["local_heldout_gold_cited"] = sum(v[1] for v in hv) / len(hv) if hv else None
+
+    # Mixed notebook: the same questions against all five documents at once.
+    if "all" in nbs:
+        mixed: Dict[str, List[Tuple[int, int]]] = {}
+        for r in rows + heldout:
+            if r["notebook"] == "both" or r.get("scope"):
+                continue
+            ans = ask(nbs["all"], r["question"])
+            a = answered(ans)
+            g = False
+            for c in ans.verified_citations:
+                if c["weak"]:
+                    continue
+                ch = nbs["all"].index.chunk_at(c["source_id"], c["position"])
+                if ch is not None and M.span_in(ch.text, r["relevant_spans"]):
+                    g = True
+                    break
+            mixed.setdefault(r["kind"], []).append((int(a), int(g)))
+        allv = [v for vals in mixed.values() for v in vals]
+        out["local_mixed_gold_cited"] = sum(v[1] for v in allv) / len(allv) if allv else None
+        out["local_mixed_wrong_answer"] = (sum(1 for v in allv if v[0] and not v[1]) / len(allv)
+                                           if allv else None)
+        out["_local_mixed"] = ", ".join("{} {}/{} gold ({} answered)".format(
+            k, sum(v[1] for v in vals), len(vals), sum(v[0] for v in vals))
+            for k, vals in sorted(mixed.items()))
+
+    facts = facts_hit = 0
+    for r in load("answers.jsonl"):
+        ans = ask(nbs[r["notebook"]], r["question"])
+        n_cit += len(ans.verified_citations)
+        n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
+        for fact in r["reference_facts"]:
+            facts += 1
+            facts_hit += 1 if answered(ans) and _states(ans.text, [fact]) else 0
+    out["local_fact_recall"] = facts_hit / facts if facts else None
+    out["local_citation_precision"] = n_ok / n_cit if n_cit else None
+
+    fa = n_fa = fr = n_fr = 0
+    for r in load("gate.jsonl"):
+        scope = ScopeFilter.parse(r["scope"]) if r.get("scope") else None
+        ans = ask(nbs[r["notebook"]], r["question"], scope)
+        a = answered(ans)
+        if r["expected"] == "answer":
+            n_fr += 1
+            fr += 0 if a else 1
+            if not a and ans.reason.startswith("Local engine"):
+                misses.append({"q": r["question"], "nb": r["notebook"], "kind": "local_decline",
+                               "reason": ans.reason})
+        else:
+            n_fa += 1
+            fa += 1 if a else 0
+            if a:
+                misses.append({"q": r["question"], "nb": r["notebook"], "kind": "false_answer",
+                               "answer": ans.text[:200]})
+    out["local_false_answer"] = fa / n_fa if n_fa else None
+    out["local_false_decline"] = fr / n_fr if n_fr else None
+    return misses
+
+
 def eval_injection(out: Dict, llm_factory) -> List[Dict]:
     """Structural resistance (offline): off-topic probes must be refused with
     zero LLM calls, and injected text must never reach the system prompt."""
@@ -309,6 +478,7 @@ def run(offline: bool) -> Dict:
     out["_gate_errors"] = eval_gate(nbs, out, settings)
     eval_followups(nbs, out, settings)
     eval_answers(nbs, out, llm_factory, offline)
+    out["_local_misses"] = eval_local(nbs, out)
     if offline:
         out["_injection_failures"] = eval_injection(out, llm_factory)
     return out

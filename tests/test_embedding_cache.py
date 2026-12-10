@@ -30,7 +30,7 @@ def test_embeddings_are_persisted(tmp_path):
 def test_corpus_records_the_embedding_signature(tmp_path):
     store = DocumentStore(tmp_path, embedder=HashingEmbedder(dimensions=256))
     store.add("syllabus.md", TEXT)
-    assert read_corpus(tmp_path)["embedding_signature"] == "hashing:256"
+    assert read_corpus(tmp_path)["embedding_signature"] == "hashing:256:v2"
 
 
 def test_cached_vectors_are_reused_on_reload(tmp_path):
@@ -48,7 +48,7 @@ def test_changing_dimensions_invalidates_the_cache(tmp_path):
 
     second = DocumentStore(tmp_path, embedder=HashingEmbedder(dimensions=512))
     assert len(second.index._chunks[0].embedding) == 512
-    assert read_corpus(tmp_path)["embedding_signature"] == "hashing:512"
+    assert read_corpus(tmp_path)["embedding_signature"] == "hashing:512:v2"
 
 
 def test_reembedded_corpus_is_saved_once(tmp_path):

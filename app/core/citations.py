@@ -87,7 +87,19 @@ def _content(text: str) -> set:
 
 
 _TRAILING_MARKERS = re.compile(r"([.!?])((?:\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\](?!\())+)")
-_BREAK = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(*#\-])")
+# A sentence ends at . ! ? + whitespace, or at a CJK full stop (。！？, no
+# space needed); _split_seg then checks the next character can start one.
+_BREAK = re.compile(r"(?:(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f])\s*)(?=\S)")
+_OPENERS = frozenset("\"'(*#-\u00bf\u00a1\u00ab\u201c\u2018\u300c")
+
+
+def _starts_sentence(ch: str) -> bool:
+    """Uppercase in any script (É, Ж, Ω), a digit, an opening quote/bracket,
+    or a letter from a caseless script (中, ع, あ). Not a lowercase letter:
+    "approx. three" is one sentence."""
+    if ch.isdigit() or ch in _OPENERS or ch.isupper():
+        return True
+    return ch.isalpha() and not ch.islower()
 _LIST_START = re.compile(r"^\s*(?:[-*+]\s|#{1,6}\s|\||\d+[.)]\s)")
 
 
@@ -108,8 +120,35 @@ def split_sentences(text: str) -> List[str]:
                 segs.append(line.strip())
         for seg in segs:
             seg = _TRAILING_MARKERS.sub(lambda m: " " + m.group(2).strip() + m.group(1), seg)
-            out.extend(x.strip() for x in _BREAK.split(seg) if x.strip())
+            out.extend(x.strip() for x in _split_seg(seg) if x.strip())
     return out
+
+
+# A period after these does not end a sentence: "Dr. A. Reyes", "e.g. Canvas".
+_ABBREV = frozenset("""dr mr mrs ms prof st jr sr vs etc e.g i.e eg ie no nos fig figs inc ltd co
+corp dept approx est min max mt ft gen gov rev sgt capt col lt cf al art sec ch vol pp""".split())
+
+
+_LIST_NUM = re.compile(r"^\s*\d{1,3}[.)]$")
+
+
+def _split_seg(seg: str) -> List[str]:
+    """``_BREAK`` split that keeps titles, initials and common abbreviations
+    ("Dr. A. Reyes", "e.g. Canvas", "Art. 1") inside their sentence."""
+    parts: List[str] = []
+    start = 0
+    for m in _BREAK.finditer(seg):
+        if m.end() >= len(seg) or m.end() <= start or not _starts_sentence(seg[m.end()]):
+            continue
+        before = seg[start:m.start()].rstrip()
+        word = before.rsplit(None, 1)[-1] if before.split() else ""
+        w = word.lower().strip("([\"'*").rstrip(".")
+        if w in _ABBREV or (len(w) == 1 and w.isalpha()) or _LIST_NUM.match(before):
+            continue
+        parts.append(seg[start:m.start()])
+        start = m.end()
+    parts.append(seg[start:])
+    return parts
 
 
 def markers_in(text: str) -> List[int]:

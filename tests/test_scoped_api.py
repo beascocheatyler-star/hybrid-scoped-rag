@@ -230,14 +230,47 @@ def test_chat_rejects_a_malformed_filter(client):
     assert response.status_code == 400
 
 
-def test_chat_without_a_key_returns_503_when_generation_is_needed(client):
-    """In-scope questions need the LLM; the failure must be explicable."""
+def test_chat_without_a_key_answers_with_the_local_engine(client):
+    """No key and no model server: the built-in local engine answers, with a
+    citation into the uploaded document (LLM_PROVIDER defaults to auto)."""
     upload(client, "syllabus.md", SYLLABUS)
     response = client.post(
         "/api/chat", json={"message": "when is the final exam"}
     )
-    assert response.status_code == 503
-    assert "ANTHROPIC_API_KEY" in response.json()["detail"]
+    assert response.status_code == 200
+    body = response.json()
+    assert body["model"] == "local-extractive-v1"
+    assert "week sixteen" in body["answer"]
+    assert "[1]" in body["answer"]
+    assert body["citation_mode"] == "markers"
+    assert body["verified_citations"][0]["source_title"] == "syllabus.md"
+
+
+def test_chat_with_answers_turned_off_returns_503(tmp_path, monkeypatch):
+    """LLM_PROVIDER=none keeps the old retrieval-only behaviour, explicably."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    import importlib
+
+    import app.config as config
+    import app.core.embedding as embedding
+    import app.main
+
+    config.reset_settings()
+    embedding.reset_embedder()
+    importlib.reload(app.main)
+    try:
+        with TestClient(app.main.app) as c:
+            upload(c, "syllabus.md", SYLLABUS)
+            response = c.post("/api/chat", json={"message": "when is the final exam"})
+            assert response.status_code == 503
+            detail = response.json()["detail"]
+            assert "LLM_PROVIDER=local" in detail and "ANTHROPIC_API_KEY" in detail
+    finally:
+        monkeypatch.delenv("LLM_PROVIDER", raising=False)
+        config.reset_settings()
+        embedding.reset_embedder()
 
 
 def test_refusal_mentions_the_active_scope(client):

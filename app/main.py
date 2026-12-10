@@ -11,10 +11,13 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.upload_limits import read_capped, too_big_reason
 from app.api_v2 import create_v2_router
 from app.config import get_settings
 from app.core.embedding import get_embedder
 from app.core.engine import ChatEngine, LLMUnavailableError
+from app.core.llm import get_llm, provider_name
+from app.core.local_llm import LOCAL_MODEL_NAME
 from app.core.extract import SUPPORTED_EXTENSIONS, ExtractionError
 from app.core.guard import classify
 from app.core.metadata import InvalidFilterError, ScopeFilter
@@ -84,8 +87,12 @@ async def _invalid_filter_handler(_request, exc: InvalidFilterError):
 def _parse_scope(
     raw_scope, doc_ids: Optional[List[str]]
 ) -> Optional[ScopeFilter]:
-    """Build a ScopeFilter, turning a bad filter into a 400 rather than a 500."""
-    if not raw_scope and not doc_ids:
+    """Build a ScopeFilter, turning a bad filter into a 400 rather than a 500.
+
+    ``doc_ids=None`` means every document; ``doc_ids=[]`` means none selected,
+    which yields an empty scope (EMPTY_SCOPE refusal, no LLM call).
+    """
+    if not raw_scope and doc_ids is None:
         return None
     try:
         return ScopeFilter.parse(raw_scope, doc_ids)
@@ -98,14 +105,34 @@ def _parse_scope(
 # --------------------------------------------------------------------------
 
 
+
+def _meaning_model_text(store, settings) -> str:
+    from app.core import semantic as _semantic
+    if settings.semantic_weight <= 0:
+        return "off (SEMANTIC_WEIGHT=0)"
+    if not _semantic.available():
+        return "off (NumPy is not installed)"
+    index = getattr(store, "index", None)
+    model = index.semantic_model() if index is not None else None
+    if model is None:
+        return "waiting for more text (needs a few pages of text)"
+    return "built-in LSA, {} dims, {} terms, trained on {} passages".format(
+        model.dimensions, len(model.vocab), model.n_trained)
+
 @app.get("/api/status", response_model=StatusResponse, tags=["status"])
 def status() -> StatusResponse:
     """Health and configuration summary. Safe to call without an API key."""
     persona = personas.current
+    provider = provider_name(settings)
+    local = provider == "local"
     return StatusResponse(
         status="ok",
-        llm_configured=settings.has_api_key,
-        model=settings.model,
+        llm_configured=get_llm(settings, "chat") is not None,
+        model=LOCAL_MODEL_NAME if local else settings.model,
+        llm_provider=provider,
+        answer_engine=("built-in local engine (extractive, cited; no AI service, no network)"
+                       if local else "none (retrieval only)" if provider == "none"
+                       else "{} via {}".format(settings.model, provider)),
         documents=len(store.list_documents()),
         chunks=store.total_chunks,
         persona=PersonaModel(**persona.to_dict()),
@@ -118,6 +145,8 @@ def status() -> StatusResponse:
             rrf_k=settings.rrf_k,
             lexical_weight=settings.lexical_weight,
             dense_weight=settings.dense_weight,
+            semantic_weight=settings.semantic_weight,
+            meaning_model=_meaning_model_text(store, settings),
             dense_rescue_floor=settings.dense_rescue_floor,
             hybrid_enabled=settings.hybrid_enabled,
         ),
@@ -171,7 +200,7 @@ async def upload_documents(
     for upload in files:
         filename = upload.filename or "unnamed"
         try:
-            data = await upload.read()
+            data, size = await read_capped(upload, settings.max_upload_bytes)
         except Exception as exc:
             skipped.append(
                 {"name": filename, "reason": "Could not read: {}".format(exc)}
@@ -180,14 +209,10 @@ async def upload_documents(
         finally:
             await upload.close()
 
-        if len(data) > settings.max_upload_bytes:
+        if data is None:
             skipped.append(
-                {
-                    "name": filename,
-                    "reason": "File is {:.1f} MB; the limit is {} MB.".format(
-                        len(data) / 1024 / 1024, settings.max_upload_mb
-                    ),
-                }
+                {"name": filename,
+                 "reason": too_big_reason(size, settings.max_upload_mb)}
             )
             continue
 
@@ -310,6 +335,8 @@ def search(body: SearchRequest) -> SearchResponse:
         scope=scope,
         scope_matched_documents=matched,
         dense_rescue_floor=settings.dense_rescue_floor,
+        expansion_rescue_floor=settings.expansion_rescue_floor,
+        dense_rescue_top_n=settings.dense_rescue_top_n,
     )
 
     return SearchResponse(

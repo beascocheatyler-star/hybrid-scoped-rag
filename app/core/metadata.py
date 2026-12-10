@@ -155,7 +155,10 @@ class ScopeFilter:
         """Human-readable summary, surfaced in the API so a refusal is explicable."""
         parts = [c.describe() for c in self.conditions]
         if self.doc_ids is not None:
-            parts.append("limited to {} selected document(s)".format(len(self.doc_ids)))
+            if self.doc_ids:
+                parts.append("limited to {} selected document(s)".format(len(self.doc_ids)))
+            else:
+                parts.append("no documents selected")
         return " and ".join(parts) if parts else "the whole knowledge base"
 
     @classmethod
@@ -189,7 +192,12 @@ class ScopeFilter:
                     raise InvalidFilterError("filter contains an empty key")
                 conditions.append(cls._parse_condition(norm_key, spec))
 
-        ids = set(doc_ids) if doc_ids else None
+        # None (absent) means "no allowlist": every document. An EMPTY list
+        # means the caller selected nothing, so nothing may match. Treating []
+        # like None widened the scope to the whole corpus exactly when the user
+        # had deselected everything, the fail-open direction this module's
+        # docstring rules out.
+        ids = set(doc_ids) if doc_ids is not None else None
         return cls(conditions=conditions, doc_ids=ids)
 
     @staticmethod

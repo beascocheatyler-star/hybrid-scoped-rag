@@ -186,6 +186,40 @@ def test_meta_questions_are_allowed(syllabus_store, question):
     assert result.allows_llm
 
 
+@pytest.mark.parametrize(
+    "question",
+    ["what documents do you have?", "Hi, what can you do?", "What topics do you cover?",
+     "How do you work?", "what's your purpose"],
+)
+def test_more_pure_meta_questions_are_allowed(syllabus_store, question):
+    result = decide(syllabus_store, question)
+    assert result.decision == ScopeDecision.META
+    assert result.allows_llm
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What do you know about the Super Bowl?",
+        "How do you work out the Super Bowl point spread?",
+    ],
+)
+def test_meta_phrase_inside_an_off_topic_question_does_not_bypass_the_gate(
+    syllabus_store, question
+):
+    """META skips the relevance gate, so a meta *phrase* embedded in an
+    off-topic question must not make the whole question META."""
+    result = decide(syllabus_store, question)
+    assert result.decision == ScopeDecision.OUT_OF_SCOPE
+    assert not result.allows_llm
+
+
+def test_meta_phrase_inside_an_on_topic_question_goes_through_retrieval(syllabus_store):
+    result = decide(syllabus_store, "What do you know about the final exam?")
+    assert result.decision != ScopeDecision.META
+    assert result.allows_llm
+
+
 def test_question_with_only_stopwords_is_refused(syllabus_store):
     result = decide(syllabus_store, "the and of a")
     assert result.decision == ScopeDecision.OUT_OF_SCOPE
@@ -270,7 +304,13 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     honest limitation of the zero-dependency default, and it is recorded here
     and in docs/scope-tuning.md rather than papered over.
     """
-    result = decide(syllabus_store, "What textbook do I need?")
+    # Pinned with query expansion off (it is on by default; "materials" is
+    # deliberately not swapped in for "textbook": lexicon.NO_EXPANSION).
+    syllabus_store.index.expand_queries = False
+    try:
+        result = decide(syllabus_store, "What textbook do I need?")
+    finally:
+        syllabus_store.index.expand_queries = True
 
     assert result.decision == ScopeDecision.OUT_OF_SCOPE
     assert not result.rescued_by_dense, (
@@ -280,3 +320,26 @@ def test_vocabulary_gap_is_narrowed_but_not_closed(syllabus_store):
     # The improvement over the predecessor: retrieval is no longer empty-handed.
     assert result.hits, "Dense retrieval should surface candidates BM25 missed"
     assert any(h.dense_rank is not None for h in result.hits)
+
+
+def test_query_expansion_rescues_a_reworded_question(support_store):
+    """"deliver" never appears in the policy, "delivery" does: with expansion
+    on (the default) the question is lifted to borderline (never in_scope) by
+    the expansion rescue, while the exact-word relevance the gate reports is
+    unchanged. A floor of 1.0 disables it."""
+    q = "Can you deliver to Canada?"
+    result = decide(support_store, q)
+    assert result.decision == ScopeDecision.BORDERLINE
+    assert result.rescued_by_expansion and not result.rescued_by_dense
+    assert ("deliver", "delivery") in result.hits[0].expansions
+    hits = support_store.index.search(q, top_k=6)
+    off = classify(q, hits, relevance_floor=FLOOR, corpus_empty=False,
+                   expansion_rescue_floor=1.0)
+    assert off.decision == ScopeDecision.OUT_OF_SCOPE
+
+
+def test_generic_synonyms_are_not_swapped_into_searches(syllabus_store):
+    """"materials" may stand for a textbook inside an answer, but it is too
+    generic to search for in its place (NO_EXPANSION)."""
+    hits = syllabus_store.index.search("What textbook do I need?", top_k=6)
+    assert all(("textbook", "materials") not in h.expansions for h in hits)

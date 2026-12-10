@@ -113,6 +113,21 @@ def test_i1_excluded_source_never_reaches_the_prompt(tmp_path, two_doc_store):
     assert "Footwear" not in user_turn and "Zebra" not in user_turn
 
 
+def test_i1_empty_selection_selects_nothing(tmp_path, two_doc_store):
+    """An empty allowlist (the user unticked every source) must fail closed:
+    no candidates, EMPTY_SCOPE, and zero LLM calls. Only ``None`` means all."""
+    nothing = ScopeFilter.parse(None, [])
+    assert two_doc_store.index.search("final exam boots refund", top_k=20, scope=nothing) == []
+    assert two_doc_store.index.search("final exam boots refund", top_k=20, doc_ids=[]) == []
+    assert two_doc_store.count_matching(nothing) == 0
+
+    engine, fake = _engine(tmp_path, two_doc_store)
+    for kwargs in ({"scope": nothing}, {"doc_ids": []}):
+        answer = engine.answer("When is the final exam held?", PERSONA, **kwargs)
+        assert answer.decision == ScopeDecision.EMPTY_SCOPE
+    assert fake.call_count == 0
+
+
 # --------------------------------------------------------------------- I2
 # Notebook isolation is absolute: no query, IDF statistic, facet list or
 # duplicate check reads another notebook's data.

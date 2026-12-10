@@ -175,12 +175,20 @@ class RetrievalInfo(BaseModel):
     dense_weight: float
     dense_rescue_floor: float
     hybrid_enabled: bool
+    semantic_weight: float = 1.0
+    # The built-in meaning model for this (default) notebook, e.g.
+    # "built-in LSA, 96 dims, 1400 terms", or why there is none.
+    meaning_model: str = ""
 
 
 class StatusResponse(BaseModel):
     status: str
     llm_configured: bool
     model: str
+    # anthropic | openai | local | none. "local" is the built-in extractive
+    # answer engine: no model, no download, no network.
+    llm_provider: str = "local"
+    answer_engine: str = ""
     documents: int
     chunks: int
     persona: PersonaModel

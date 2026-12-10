@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.upload_limits import read_capped, too_big_reason
 from app.config import Settings
 from app.core.chats import LENGTHS, STYLES, ChatConfig, ChatRepo, preset_config
 from app.core.artifacts import ArtifactRepo
@@ -259,7 +260,9 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
         )
 
     def parse_scope(raw, ids) -> Optional[ScopeFilter]:
-        if not raw and not ids:
+        # ids=None: all sources. ids=[]: nothing selected -> empty scope, which
+        # the gate refuses as EMPTY_SCOPE without an LLM call.
+        if not raw and ids is None:
             return None
         try:
             return ScopeFilter.parse(raw, ids)
@@ -326,6 +329,7 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
         Each source is ingested by a background job; poll ``/jobs/{id}``."""
         store = notebook_store(nb_id)
         items = []  # (name, data, metadata, kind, mime)
+        too_big: List[SkippedSource] = []
         ctype = request.headers.get("content-type", "")
         if ctype.startswith("application/json"):
             try:
@@ -372,17 +376,21 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             for up in form.getlist("files"):
                 if not hasattr(up, "read"):
                     continue
-                data = await up.read()
+                data, size = await read_capped(up, settings.max_upload_bytes)
+                if data is None:
+                    too_big.append(SkippedSource(name=up.filename or "unnamed",
+                                                 reason=too_big_reason(size, settings.max_upload_mb)))
+                    continue
                 items.append((up.filename or "unnamed", data, meta, "file",
                               getattr(up, "content_type", "") or "", None))
         else:
             raise HTTPException(status_code=415,
                                 detail="Send multipart/form-data files or a JSON text source.")
-        if not items:
+        if not items and not too_big:
             raise HTTPException(status_code=400, detail="No sources were provided.")
 
         queued: List[QueuedSource] = []
-        skipped: List[SkippedSource] = []
+        skipped: List[SkippedSource] = list(too_big)
         for name, data, meta, kind, mime, title in items:
             ext = Path(name).suffix.lower()
             if ext not in SUPPORTED_EXTENSIONS:
@@ -496,6 +504,8 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             question=body.query, hits=hits, relevance_floor=settings.relevance_floor,
             corpus_empty=store.is_empty, scope=scope, scope_matched_documents=matched,
             dense_rescue_floor=settings.dense_rescue_floor,
+            expansion_rescue_floor=settings.expansion_rescue_floor,
+            dense_rescue_top_n=settings.dense_rescue_top_n,
         )
         return SearchResponse(
             query=body.query,
@@ -826,8 +836,10 @@ def create_v2_router(services: Services, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=400, detail="quiz types must be among {}".format(QUIZ_TYPES))
         if body.source_ids is not None:
             known = {x.id for x in store.list_sources() if x.status == "ready"}
+            if not body.source_ids:
+                raise HTTPException(status_code=400, detail="Select at least one source.")
             bad = [x for x in body.source_ids if x not in known]
-            if bad or not body.source_ids:
+            if bad:
                 raise HTTPException(status_code=400, detail="Unknown or unready source ids: {}".format(bad))
         title = body.title or {"report": "Report", "data_table": "Data table", "mind_map": "Mind map",
                                "flashcards": "Flashcards", "quiz": "Quiz"}[body.type]

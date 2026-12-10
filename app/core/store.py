@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from app.core.chunking import chunk_text
-from app.core.embedding import Embedder, get_embedder
+from app.core.embedding import Embedder, get_embedder, vector_signature
 from app.core.extract import extract
 from app.core.metadata import ScopeFilter, collect_facets, normalize_metadata
 from app.core.retrieval import Chunk, HybridIndex, RRF_K_DEFAULT
@@ -79,6 +79,7 @@ class DocumentStore:
         rrf_k: int = RRF_K_DEFAULT,
         lexical_weight: float = 1.0,
         dense_weight: float = 1.0,
+        semantic_weight: float = 1.0,
     ):
         self.data_dir = Path(data_dir)
         self.chunk_size = chunk_size
@@ -89,6 +90,7 @@ class DocumentStore:
             rrf_k=rrf_k,
             lexical_weight=lexical_weight,
             dense_weight=dense_weight,
+            semantic_weight=semantic_weight,
         )
 
         self._lock = threading.RLock()
@@ -102,7 +104,7 @@ class DocumentStore:
     @property
     def _embedding_signature(self) -> str:
         """Identifies the vector space, so cached vectors are never mismatched."""
-        return "{}:{}".format(self.embedder.name, self.embedder.dimensions)
+        return vector_signature(self.embedder)
 
     # --- persistence ---------------------------------------------------
 

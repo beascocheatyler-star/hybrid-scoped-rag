@@ -266,11 +266,27 @@ def set_llm_override(llm: Optional[Any]) -> None:
 
 
 def get_llm(settings, task: str = "chat"):
-    """Return an LLMClient for ``task`` or None if nothing is configured."""
+    """Return an LLMClient for ``task`` or None if nothing is configured.
+
+    With the built-in local engine (``LLM_PROVIDER=local``, the default when
+    no key or model server is set) only ``chat`` gets a client; every other
+    task (rewrite, multi-query, studio, guides, overview, judge) gets None so
+    its caller takes its deterministic/extractive path. Nothing here opens a
+    network connection unless anthropic/openai is explicitly configured.
+    """
     if _override is not None:
         return _override
+    provider = provider_name(settings)
+    if provider == "none":
+        return None
+    if provider == "local":
+        if task != "chat":
+            return None
+        from app.core.local_llm import LocalLLM
+
+        return LocalLLM()
     model = getattr(settings, "model_" + task, "") or settings.model
-    if settings.llm_provider == "openai":
+    if provider == "openai":
         if not settings.openai_base_url:
             return None
         return OpenAICompatLLM(model, settings.openai_base_url, settings.openai_api_key,
@@ -280,3 +296,16 @@ def get_llm(settings, task: str = "chat"):
     return AnthropicLLM(model, effort=settings.effort, max_tokens=max(settings.max_tokens, 1024),
                         api_key=settings.anthropic_api_key,
                         refusal_fallback=settings.refusal_fallback)
+
+
+def provider_name(settings) -> str:
+    """anthropic | openai | local | none, with ``auto`` resolved."""
+    eff = getattr(settings, "effective_llm_provider", None)
+    if isinstance(eff, str):
+        return eff
+    p = (getattr(settings, "llm_provider", "") or "auto").lower()
+    if p == "auto":
+        if getattr(settings, "has_api_key", False):
+            return "anthropic"
+        return "openai" if getattr(settings, "openai_base_url", "") else "local"
+    return p

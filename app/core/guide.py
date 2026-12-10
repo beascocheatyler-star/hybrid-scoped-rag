@@ -80,7 +80,7 @@ def _top_terms(text: str, k: int) -> List[str]:
     words = [w for w in tokenize(text) if len(w) > 3 and not w.isdigit() and w not in _WEAK]
     counts = Counter(words)
     # Prefer repeated two-word phrases, which read better as topics.
-    toks = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]+", text)]
+    toks = [w for w in re.findall(r"[^\W\d_][\w'-]+", text)]
     low = [t.lower() for t in toks]
     bigrams = Counter(
         (a, b) for a, b in zip(low, low[1:])

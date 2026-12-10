@@ -154,7 +154,7 @@ class Quiz(BaseModel):
 def select_passages(store, source_ids: Optional[List[str]], focus: str = "",
                     k: int = MAX_PASSAGES) -> List[Chunk]:
     """Chunks from the selected sources only (I1)."""
-    scope = ScopeFilter.parse(doc_ids=source_ids) if source_ids else None
+    scope = ScopeFilter.parse(doc_ids=source_ids) if source_ids is not None else None
     allowed = {d.doc_id for d in store.list_documents()
                if scope is None or scope.matches(d.doc_id, d.metadata)}
     pool = [c for c in store.index._chunks if c.doc_id in allowed]
@@ -246,7 +246,7 @@ def facts(passages: Sequence[Chunk], focus: str = "") -> List[Tuple[int, str]]:
 
 def _key_term(sentence: str, difficulty: str, rng: random.Random) -> Optional[str]:
     nums = _NUM.findall(sentence)
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]{3,}", sentence) if w.lower() not in STOPWORDS]
+    words = [w for w in re.findall(r"[^\W\d_][\w'-]{3,}", sentence) if w.lower() not in STOPWORDS]
     if difficulty == "hard" and nums:
         return nums[0]
     if difficulty == "easy" and words:
@@ -699,12 +699,14 @@ def generate(atype: str, params: Dict, store, source_ids: Optional[List[str]], s
     if atype not in TYPES:
         raise ValueError("Unknown artifact type {!r}".format(atype))
     focus = (params.get("focus") or params.get("custom_prompt") or "").strip()
-    scope = ScopeFilter.parse(doc_ids=source_ids) if source_ids else None
+    scope = ScopeFilter.parse(doc_ids=source_ids) if source_ids is not None else None
     if focus:
         hits = store.index.search(focus, top_k=settings.top_k, scope=scope)
         res = classify(focus, hits, relevance_floor=settings.relevance_floor, corpus_empty=store.is_empty,
                        scope=scope, scope_matched_documents=store.count_matching(scope),
-                       dense_rescue_floor=settings.dense_rescue_floor)
+                       dense_rescue_floor=settings.dense_rescue_floor,
+                       expansion_rescue_floor=settings.expansion_rescue_floor,
+                       dense_rescue_top_n=settings.dense_rescue_top_n)
         if not res.allows_llm or res.decision in ("small_talk", "meta"):
             raise StudioRefused("The focus “{}” is outside what the selected sources cover ({}).".format(
                 focus, res.reason))
@@ -715,7 +717,7 @@ def generate(atype: str, params: Dict, store, source_ids: Optional[List[str]], s
         progress(0.2)
     guides = {}
     for d in store.list_documents():
-        if source_ids and d.doc_id not in source_ids:
+        if source_ids is not None and d.doc_id not in source_ids:
             continue
         src = store.get_source(d.doc_id)
         guides[d.name] = (src.guide if src else {}) or {}

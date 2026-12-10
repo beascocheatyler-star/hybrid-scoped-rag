@@ -9,6 +9,14 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from app.config import Settings
 from app.core.citations import CITATION_RULES, process as process_citations
 from app.core.llm import AnthropicLLM, LLMRefusalError, get_llm
+from app.core.local_llm import (
+    LOCAL_MODEL_NAME,
+    LocalLLM,
+    Passage,
+    meta_reply,
+    small_talk_reply,
+    word_tokens,
+)
 from app.core.query import QueryPlan, llm_rewriter, plan_query, select_context
 from app.core.guard import (
     ScopeDecision,
@@ -250,7 +258,7 @@ class ChatEngine:
                 reason="Empty question.",
             )
 
-        if scope is None and doc_ids:
+        if scope is None and doc_ids is not None:
             scope = ScopeFilter.parse(doc_ids=doc_ids)
 
         plan = self.plan(question, history or [], scope)
@@ -280,7 +288,8 @@ class ChatEngine:
             ctx = select_context(plan, self.store, self.settings, scope,
                                  get_llm(self.settings, "rewrite") if self.settings.multi_query else None)
             result.hits = ctx
-        answer = self._generate(question, persona, result, history or [], matched)
+        answer = self._generate(question, persona, result, history or [], matched,
+                                retrieval_query=plan.retrieval_query)
         answer.retrieval_query = plan.retrieval_query
         answer.rewrite = plan.rewrite
         return answer
@@ -296,6 +305,8 @@ class ChatEngine:
             question, history, self.store,
             relevance_floor=self.settings.relevance_floor,
             dense_rescue_floor=self.settings.dense_rescue_floor,
+            expansion_rescue_floor=self.settings.expansion_rescue_floor,
+            dense_rescue_top_n=self.settings.dense_rescue_top_n,
             scope=scope, top_k=self.settings.top_k,
             rewrite_mode=self.settings.query_rewrite, rewriter=rewriter)
 
@@ -304,6 +315,8 @@ class ChatEngine:
     def _llm(self):
         """The chat LLM. A client injected via ``_client`` (tests, legacy
         callers) is wrapped; otherwise the configured provider is used."""
+        if isinstance(self._client, LocalLLM):
+            return self._client
         if self._client is not None:
             return AnthropicLLM(self.settings.model_chat or self.settings.model,
                                 effort=self.settings.effort,
@@ -312,11 +325,89 @@ class ChatEngine:
         llm = get_llm(self.settings, "chat")
         if llm is None:
             raise LLMUnavailableError(
-                "No LLM is configured. Set ANTHROPIC_API_KEY (or LLM_PROVIDER=openai "
-                "with OPENAI_BASE_URL for Ollama/vLLM). Retrieval, scoping, and the "
+                "Answers are turned off (LLM_PROVIDER=none). Set LLM_PROVIDER=local for "
+                "the built-in local engine, ANTHROPIC_API_KEY, or LLM_PROVIDER=openai "
+                "with OPENAI_BASE_URL for Ollama/vLLM. Retrieval, scoping, and the "
                 "scope gate all work without one — try `python scripts/demo_hybrid.py`."
             )
         return llm
+
+    # --- built-in local engine -------------------------------------------
+
+    def _suggestions(self) -> List[str]:
+        """A few questions from the extractive source guides, if any."""
+        out: List[str] = []
+        lister = getattr(self.store, "list_sources", None)
+        if lister is None:
+            return out
+        try:
+            for src in lister():
+                for q in ((getattr(src, "guide", None) or {}).get("questions") or [])[:1]:
+                    if q and q not in out:
+                        out.append(str(q))
+        except Exception:  # suggestions are decoration; never fail an answer
+            return []
+        return out[:2]
+
+    def _expand_fragments(self, hits: List[SearchHit], limit: int = 2) -> List[SearchHit]:
+        """Small-to-big: a passage that starts mid-sentence ("...terials and
+        workmanship") lost its first sentence to the chunk boundary, and that
+        sentence is often the answer ("All gear carries a 2-year warranty").
+        Append the preceding chunk of the same source as an extra passage.
+        Appended at the end so the numbering of the retrieved passages, which
+        the stream has already sent, does not change."""
+        index = getattr(self.store, "index", None)
+        if index is None or not hasattr(index, "chunk_at"):
+            return hits
+        have = {h.chunk.chunk_id for h in hits}
+        extra: List[SearchHit] = []
+        for h in hits[:4]:
+            head = h.chunk.text.lstrip()[:1]
+            if not head or not head.islower() or h.chunk.position <= 0:
+                continue
+            prev = index.chunk_at(h.chunk.doc_id, h.chunk.position - 1)
+            if prev is None or prev.chunk_id in have:
+                continue
+            have.add(prev.chunk_id)
+            extra.append(SearchHit(chunk=prev, score=h.score * 0.9, normalized=h.normalized,
+                                   coverage=h.coverage, dense_score=h.dense_score))
+            if len(extra) >= limit:
+                break
+        return list(hits) + extra
+
+    def _local_answer(self, llm: LocalLLM, question: str, persona: Persona,
+                      scope: ScopeResult, matched: int, retrieval_query: str = "") -> Answer:
+        """Answer with the built-in engine: no model, no network."""
+        docs = [d.name for d in self.store.list_documents()]
+        if scope.decision in (ScopeDecision.SMALL_TALK, ScopeDecision.META):
+            fn = small_talk_reply if scope.decision == ScopeDecision.SMALL_TALK else meta_reply
+            return Answer(
+                text=fn(question, persona.name, persona.topic, docs, self._suggestions()),
+                in_scope=True, decision=scope.decision, best_score=scope.best_score,
+                reason=scope.reason, model=LOCAL_MODEL_NAME, documents_in_scope=matched,
+                scope_description=scope.scope_description, usage={"input_tokens": 0, "output_tokens": 0})
+        llm.embedder = self.store.embedder
+        model_of = getattr(self.store.index, "semantic_model", None)
+        llm.meaning = model_of() if model_of is not None else None
+        scope.hits = self._expand_fragments(scope.hits)
+        passages = [Passage(i, h.chunk.text, h.chunk.doc_name, rank=i - 1,
+                            section=h.chunk.section_path or "")
+                    for i, h in enumerate(scope.hits, start=1)]
+        unsure = scope.needs_verification or scope.rescued_by_dense
+        rq = retrieval_query if retrieval_query and retrieval_query != question else ""
+        reply = llm.answer(question, passages, unsure=unsure, doc_names=docs, scoring_query=rq)
+        if reply.declined:
+            return Answer(
+                text=reply.text, in_scope=False, decision=ScopeDecision.OUT_OF_SCOPE,
+                best_score=scope.best_score, reason="Local engine: " + reply.reason,
+                model=LOCAL_MODEL_NAME, dense_score=scope.dense_score,
+                rescued_by_dense=scope.rescued_by_dense, documents_in_scope=matched,
+                scope_description=scope.scope_description,
+                usage={"input_tokens": 0, "output_tokens": 0},
+                retrieval=[retrieval_debug(i, h) for i, h in enumerate(scope.hits, start=1)])
+        ans = self._finish(reply.text, scope, matched, {"input_tokens": 0, "output_tokens": 0},
+                           LOCAL_MODEL_NAME)
+        return ans
 
     def _prompt(self, question: str, persona: Persona, scope: ScopeResult,
                 history: List[Dict[str, str]]):
@@ -327,7 +418,7 @@ class ChatEngine:
             scope_description=scope.scope_description,
         )
         cite = "Cite supporting passages with bracketed numbers, e.g. [1] or [2][3]."
-        if scope.rescued_by_dense:
+        if scope.rescued_by_dense or scope.rescued_by_expansion:
             # The lexical gate would have refused this outright; only semantic
             # similarity brought it through: the strictest instruction.
             instruction = (
@@ -412,8 +503,11 @@ class ChatEngine:
         )
 
     def _generate(self, question: str, persona: Persona, scope: ScopeResult,
-                  history: List[Dict[str, str]], matched: int) -> Answer:
+                  history: List[Dict[str, str]], matched: int,
+                  retrieval_query: str = "") -> Answer:
         llm = self._llm()
+        if isinstance(llm, LocalLLM):
+            return self._local_answer(llm, question, persona, scope, matched, retrieval_query)
         system_prompt, messages = self._prompt(question, persona, scope, history)
         try:
             res = llm.complete(system_prompt, messages, max_tokens=self.settings.max_tokens)
@@ -444,6 +538,7 @@ class ChatEngine:
             "decision": result.decision, "reason": result.reason, "allowed": result.allows_llm,
             "relevance": round(result.best_score, 4), "coverage": round(result.coverage, 4),
             "dense_score": round(result.dense_score, 4), "rescued_by_dense": result.rescued_by_dense,
+            "rescued_by_expansion": result.rescued_by_expansion,
             "documents_in_scope": matched, "scope_description": result.scope_description,
             "refusal": None if result.allows_llm else refusal_message(
                 result, assistant_name=persona.name, topic=persona.topic,
@@ -461,6 +556,19 @@ class ChatEngine:
         yield "retrieval", {"passages": [retrieval_debug(i, h) for i, h in enumerate(result.hits, 1)]}
         try:
             llm = self._llm()
+        except Exception as exc:
+            yield "error", {"detail": str(exc)}
+            return
+        if isinstance(llm, LocalLLM):
+            ans = self._local_answer(llm, question, persona, result, matched, plan.retrieval_query)
+            for tok in word_tokens(ans.text):
+                yield "token", {"text": tok}
+            ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
+            yield "citations", {"citations": ans.verified_citations, "sentences": ans.sentences,
+                                "mode": ans.citation_mode, "hallucinated": ans.hallucinated_citations}
+            yield "done", {"answer_obj": ans}
+            return
+        try:
             system_prompt, messages = self._prompt(question, persona, result, history)
             stream = llm.stream(system_prompt, messages, max_tokens=self.settings.max_tokens)
             for delta in stream:

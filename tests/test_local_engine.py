@@ -253,6 +253,13 @@ def test_definition_of_something_absent_is_declined():
     assert not ask("Do gift cards expire?", shop).declined
 
 
+def test_a_conditional_exception_does_not_lead_the_answer():
+    text = ("## Exchanges\n\nIf the returned item never arrives, the customer is charged after 30 days.\n\n"
+            "## Returns\n\nCustomers may return most items within 45 days of delivery.")
+    r = ask("How many days do I have to return an item?", text)
+    assert r.text.split("\n")[2].startswith("Customers may return most items within 45 days")
+
+
 def test_small_talk_and_meta_replies_describe_the_app():
     docs = ["a.md", "b.md"]
     assert "2 sources (a.md, b.md)" in L.small_talk_reply("hello", "TA", "CS1428", docs)

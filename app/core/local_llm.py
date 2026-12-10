@@ -115,6 +115,7 @@ _QUANTITY_NOUN = re.compile(
     r"term|length|salary|amount|minimum|maximum|weight|worth|window|age)\b", _Q)
 
 
+_CONDITIONAL = re.compile(r"^\W*(if|unless|when|whenever|once|although|though|except|in case)\b", re.I)
 _PERCENT_Q = re.compile(r"\b(percent|percentage|worth|weight|weighted)\b", _Q)
 _MONEY_Q = re.compile(r"\bhow much (is|are|does|do|will|would|did)\b|\b(cost|costs|price|"
                       r"prices|fee|fees|charge|charges)\b", _Q)
@@ -543,7 +544,13 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
         # lose 10 points") states the fact; one that mentions it later ("Each
         # student has three late days ... to waive the penalty") is about
         # something else.
-        subject = 0.04 if any(t in c.stems[:2] for t in c.qmatch) else 0.0
+        # A sentence that opens with a condition ("If the returned item never
+        # arrives, ...") states an exception, not the rule the question asks
+        # about: no subject credit, and a small penalty.
+        if _CONDITIONAL.match(c.text):
+            subject = -0.03
+        else:
+            subject = 0.04 if any(t in c.stems[:2] for t in c.qmatch) else 0.0
         # The section heading says what a sentence is about: a sentence under
         # "Returns" answers "how long do I have to return an item" better than
         # one under "Exchanges" that mentions returned items in passing.

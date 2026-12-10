@@ -12,6 +12,17 @@
 #     no model download, no network. It quotes the best sentences from your
 #     documents with [n] citations and declines when they don't hold the answer.
 #     Source guides, the notebook overview and Studio are built extractively.
+#   * MEANING MODEL, built in and always on: the app learns which words mean
+#     related things from YOUR documents (app/core/semantic.py: LSA trained on
+#     each notebook, pure Python + NumPy, no download) and swaps question words
+#     your documents never use for forms/synonyms they do use ("wore" -> "worn",
+#     "shoes" -> "footwear"). So a reworded question can still find its answer.
+#   * Optional NEURAL meaning model (--meaning-model): a small multilingual
+#     sentence-embedding model (paraphrase-multilingual-MiniLM-L12-v2, ~135 MB)
+#     is downloaded ONCE into <install>/models/meaning and then runs locally with
+#     onnxruntime - never the network again. It answers more reworded and
+#     non-English questions (e.g. Spanish/Chinese questions about English
+#     documents). Needs Python 3.10+. Off by default: it is a big download.
 #   * Branch: the local engine lands on 'main' when its pull request is merged.
 #     Until then this script detects that 'main' lacks app/core/local_llm.py and
 #     uses the 'feat/local-engine' branch instead. BRANCH=... overrides this.
@@ -26,6 +37,9 @@
 #   --no-check     skip the temporary-server self-test (health check + ingest)
 #   --port N       port to serve on (default 8000, or $PORT)
 #   --host H       bind address (default 127.0.0.1 = this Mac only, or $HOST)
+#   --meaning-model     also install the optional neural meaning model (one-time
+#                       ~135 MB download, then offline). Remembered on re-runs.
+#   --no-meaning-model  go back to the built-in meaning model only
 #   -y, --yes      do not ask before installing Python with Homebrew
 #   -h, --help     show this help
 #
@@ -65,6 +79,16 @@ DO_START=1
 DO_SAMPLE=1
 DO_CHECK=1
 ASSUME_YES=0
+MEANING=""     # "", "on" or "off" (empty = keep the previous choice; default off)
+
+# The optional neural meaning model, pinned to one revision with checksums.
+MM_REPO="Xenova/paraphrase-multilingual-MiniLM-L12-v2"
+MM_REV="2c4055b12046f11709e9df2c122e59ffbdc2f900"
+MM_FILES="config.json:05b570bff786faa5c4604152aa16f19f77ed6dfc31e47dd0f3dd987078693ac7
+tokenizer.json:b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441
+tokenizer_config.json:3f5961b9ac86288cccdb97f32fb848d6187c78e1603958c53f3ea1f296b7d8a2
+special_tokens_map.json:06e405a36dfe4b9604f484f6a1e619af1a7f7d09e34a8555eb0b77b66318067f
+onnx/model_quantized.onnx:66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc"
 
 MIN_MINOR=9    # Python 3.9 is in the repo's CI matrix (.github/workflows/tests.yml)
 MAX_MINOR=13   # 3.12 is the newest in CI; 3.13 passes the test suite locally. 3.14+ untested.
@@ -87,6 +111,8 @@ while [ $# -gt 0 ]; do
     --no-check)  DO_CHECK=0 ;;
     --port)      [ $# -ge 2 ] || die "--port needs a number"; PORT="$2"; shift ;;
     --host)      [ $# -ge 2 ] || die "--host needs an address"; HOST="$2"; shift ;;
+    --meaning-model)    MEANING=on ;;
+    --no-meaning-model) MEANING=off ;;
     -y|--yes)    ASSUME_YES=1 ;;
     -h|--help)   usage; exit 0 ;;
     *)           die "Unknown option: $1 (try --help)" ;;
@@ -309,6 +335,97 @@ else
   ok "dependencies installed"
 fi
 
+# ----------------------------- 4b. meaning model --------------------------------
+step "Meaning model"
+MM_DIR="$INSTALL_DIR/models/meaning"
+MM_MARK="$VENV/.hsr-meaning-model"
+if [ -z "$MEANING" ]; then
+  if [ -f "$MM_MARK" ]; then MEANING=on; else MEANING=off; fi
+fi
+if "$VPY" -c "import numpy" >/dev/null 2>&1 && [ -f app/core/semantic.py ]; then
+  ok "built-in meaning model: on (learned from your documents, no download)"
+else
+  warn "built-in meaning model unavailable on this checkout (keyword + hashing search only)"
+fi
+
+sha256_of() {  # portable: macOS has shasum, Linux has sha256sum
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else sha256sum "$1" | awk '{print $1}'; fi
+}
+
+install_meaning_model() {  # 0 = installed and verified offline
+  local minor line rel want got
+  minor="$("$VPY" -c 'import sys;print(sys.version_info[1])')"
+  if [ "$minor" -lt 10 ]; then
+    warn "the neural meaning model needs Python 3.10+ (onnxruntime); this venv is 3.$minor."
+    warn "Re-run with a newer Python, e.g.  PYTHON=python3.12 bash $0 --meaning-model"
+    return 1
+  fi
+  if [ ! -f requirements-meaning.txt ] || ! grep -q "OnnxEmbedder" app/core/embedding.py 2>/dev/null; then
+    warn "this checkout has no neural meaning model support (app/core/embedding.py)."
+    return 1
+  fi
+  if ! "$VPY" -c "import onnxruntime, tokenizers" >/dev/null 2>&1; then
+    say "    Installing onnxruntime + tokenizers (no torch)..."
+    "$VPY" -m pip install --disable-pip-version-check "onnxruntime>=1.17" "tokenizers>=0.15" \
+      || { warn "pip could not install onnxruntime/tokenizers."; return 1; }
+  fi
+  mkdir -p "$MM_DIR/onnx"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    rel="${line%%:*}"; want="${line##*:}"
+    if [ -f "$MM_DIR/$rel" ] && [ "$(sha256_of "$MM_DIR/$rel")" = "$want" ]; then continue; fi
+    say "    Downloading $rel (one time)..."
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$MM_DIR/$rel.part" \
+      "https://huggingface.co/$MM_REPO/resolve/$MM_REV/$rel" \
+      || { warn "download of $rel failed."; rm -f "$MM_DIR/$rel.part"; return 1; }
+    got="$(sha256_of "$MM_DIR/$rel.part")"
+    if [ "$got" != "$want" ]; then
+      rm -f "$MM_DIR/$rel.part"
+      warn "checksum mismatch for $rel (got $got)."
+      return 1
+    fi
+    mv "$MM_DIR/$rel.part" "$MM_DIR/$rel"
+  done <<MMEOF
+$MM_FILES
+MMEOF
+  printf '%s\n' "$MM_REPO" > "$MM_DIR/model_id.txt"
+  # Verify it loads with every network path closed (offline flags + no sockets).
+  if HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 EMBEDDING_MODEL_DIR="$MM_DIR" "$VPY" - <<'PYEOF'
+import socket
+def _no_net(*a, **k):
+    raise OSError("network disabled during the meaning-model check")
+socket.socket.connect = _no_net
+socket.create_connection = _no_net
+from app.core.embedding import OnnxEmbedder
+e = OnnxEmbedder()
+v = e.embed_batch(["When is the final exam?", "¿Cuándo es el examen final?", "lasagna recipe"])
+dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+assert dot(v[0], v[1]) > dot(v[0], v[2]) + 0.2, "model output looks wrong"
+print("    ok: neural meaning model loads offline: %s (%d dims)" % (e.name, e.dimensions))
+PYEOF
+  then
+    return 0
+  fi
+  warn "the neural meaning model did not load offline."
+  return 1
+}
+
+EMB_BACKEND=hashing
+if [ "$MEANING" = "on" ]; then
+  if install_meaning_model; then
+    EMB_BACKEND=onnx
+    : > "$MM_MARK"
+    ok "neural meaning model: on ($MM_DIR, runs offline)"
+  else
+    rm -f "$MM_MARK"
+    warn "continuing with the built-in meaning model only (everything else works)."
+  fi
+else
+  rm -f "$MM_MARK"
+  ok "neural meaning model: off (add --meaning-model for reworded/non-English questions)"
+fi
+
 # ----------------------------- 5. local-mode configuration -------------------
 step "Writing local-only configuration"
 DATA_DIR_PATH="$INSTALL_DIR/data"
@@ -336,11 +453,18 @@ ANTHROPIC_API_KEY=
 STT_PROVIDER=faster-whisper
 
 # --- retrieval: fully local (app/config.py; app/core/embedding.py) -----------
-# 'hashing' = built-in embedder: no download, no network. The default is "auto",
-# which would silently switch to sentence-transformers (and download a model
-# from Hugging Face) if that package were ever installed.
-EMBEDDING_BACKEND=hashing
+# 'hashing' = built-in embedder: no download, no network. 'onnx' = the neural
+# meaning model installed by --meaning-model, loaded from EMBEDDING_MODEL_DIR
+# with no network. The app default is "auto", which would silently switch to
+# sentence-transformers (and download a model) if that package were installed.
+EMBEDDING_BACKEND=$EMB_BACKEND
+EMBEDDING_MODEL_DIR=$MM_DIR
 EMBEDDING_DIMENSIONS=1024
+HF_HUB_OFFLINE=1
+TRANSFORMERS_OFFLINE=1
+# Built-in meaning model (app/core/semantic.py) and query expansion: on.
+SEMANTIC_WEIGHT=1.0
+QUERY_EXPANSION=true
 QUERY_REWRITE=heuristic
 MULTI_QUERY=false
 RERANKER=off
@@ -380,7 +504,8 @@ PORT="\${PORT:-$PORT}"
 unset ANTHROPIC_API_KEY OPENAI_API_KEY OPENAI_BASE_URL STT_API_KEY STT_BASE_URL STT_MODEL
 export ANTHROPIC_API_KEY="" OPENAI_API_KEY="" OPENAI_BASE_URL=""
 export LLM_PROVIDER=local STT_PROVIDER=faster-whisper
-export EMBEDDING_BACKEND=hashing EMBEDDING_DIMENSIONS=1024
+export EMBEDDING_BACKEND=$EMB_BACKEND EMBEDDING_MODEL_DIR="$MM_DIR" EMBEDDING_DIMENSIONS=1024
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSION=true
 export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=off
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
 export DATA_DIR="$DATA_DIR_PATH"
@@ -394,7 +519,8 @@ ok "wrote $INSTALL_DIR/start-local.sh"
 unset ANTHROPIC_API_KEY OPENAI_API_KEY OPENAI_BASE_URL STT_API_KEY STT_BASE_URL STT_MODEL
 export ANTHROPIC_API_KEY="" OPENAI_API_KEY="" OPENAI_BASE_URL=""
 export LLM_PROVIDER=local STT_PROVIDER=faster-whisper
-export EMBEDDING_BACKEND=hashing EMBEDDING_DIMENSIONS=1024
+export EMBEDDING_BACKEND=$EMB_BACKEND EMBEDDING_MODEL_DIR="$MM_DIR" EMBEDDING_DIMENSIONS=1024
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSION=true
 export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=off
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
 export DATA_DIR="$DATA_DIR_PATH"
@@ -463,7 +589,11 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
   LLMC="$(printf '%s' "$STATUS_JSON" | json_get 'd["llm_configured"]')"
   LLMP="$(printf '%s' "$STATUS_JSON" | json_get 'd.get("llm_provider", "?")')"
   DOCS="$(printf '%s' "$STATUS_JSON" | json_get 'd["documents"]')"
-  case "$EMB" in hashing*) ok "embedder: $EMB (built in, offline)";; *) die "unexpected embedder '$EMB' - expected hashing";; esac
+  case "$EMB_BACKEND:$EMB" in
+    hashing:hashing*) ok "embedder: $EMB (built in, offline)";;
+    onnx:onnx:*)      ok "embedder: $EMB (neural meaning model, local files, offline)";;
+    *) die "unexpected embedder '$EMB' - expected $EMB_BACKEND";;
+  esac
   if [ "$HAS_ENGINE" = "1" ]; then
     if [ "$LLMP" = "local" ] && [ "$LLMC" = "True" ]; then
       ok "answers: built-in local engine ($(printf '%s' "$STATUS_JSON" | json_get 'd["model"]')), no AI service"
@@ -495,6 +625,7 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
         sleep 1; i=$((i + 1))
       done
       SAMPLE_COUNT="$(curl -fsS "$BASE_URL/api/status" | json_get 'd["documents"]')"
+      ok "meaning model: $(curl -fsS "$BASE_URL/api/status" | json_get 'd["retrieval"].get("meaning_model", "n/a")')"
       ok "ingested $SAMPLE_COUNT example documents ($(curl -fsS "$BASE_URL/api/status" | json_get 'd["chunks"]') chunks), guides built extractively"
     else
       ok "library already has $DOCS document(s); not adding samples"
@@ -534,6 +665,32 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
         warn "your documents did not answer the test question (that is fine): $(json_get 'd["decision"]' < "$TMP_DIR/chat.json")"
       fi
     fi
+    # Reworded questions (none of their key words are in the documents' text)
+    # must still get a cited answer from the sample documents.
+    if [ "$HAS_ENGINE" = "1" ] && [ "$DO_SAMPLE" = "1" ] && [ "$SAMPLE_COUNT" != "0" ] \
+       && [ -f app/core/semantic.py ]; then
+      PQS="What if my code won't build?"
+      if [ "$EMB_BACKEND" = "onnx" ]; then
+        PQS="$PQS
+¿Cuándo es el examen final?"
+      fi
+      while IFS= read -r PQ; do
+        [ -n "$PQ" ] || continue
+        PBODY="$("$VPY" -c 'import json,sys; print(json.dumps({"message": sys.argv[1]}))' "$PQ")"
+        P_CODE="$(curl -s -o "$TMP_DIR/para.json" -w '%{http_code}' --max-time 60 \
+          -H 'Content-Type: application/json' -d "$PBODY" "$BASE_URL/api/chat" || true)"
+        [ "$P_CODE" = "200" ] || die "reworded question returned HTTP $P_CODE"
+        P_OK="$(json_get 'int(d.get("in_scope") is True and len(d.get("citations") or []) > 0 and "[" in d.get("answer",""))' < "$TMP_DIR/para.json")"
+        if [ "$P_OK" = "1" ]; then
+          ok "reworded question answered with citations: \"$PQ\""
+          json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/para.json"
+        else
+          die "expected a cited answer to the reworded question \"$PQ\", got: $(head -c 300 "$TMP_DIR/para.json")"
+        fi
+      done <<PQEOF
+$PQS
+PQEOF
+    fi
     OFF_CODE="$(curl -s -o "$TMP_DIR/off.json" -w '%{http_code}' --max-time 30 -H 'Content-Type: application/json' \
       -d '{"message":"Who won the Super Bowl in 1999?"}' "$BASE_URL/api/chat" || true)"
     OFF_DEC="$(json_get 'd.get("decision", "?")' < "$TMP_DIR/off.json" 2>/dev/null || echo '?')"
@@ -564,6 +721,7 @@ cat <<EOF
  Stop it:                Ctrl-C in the terminal that is running it
  Update later:           re-run this script (it pulls, then reuses everything)
 
+ Meaning model: built in (learned from your documents)$( [ "$EMB_BACKEND" = "onnx" ] && printf ' + neural (models/meaning, offline)' )
  Everything runs on this Mac:  chat answers from the built-in local engine
    (quoted sentences with [n] citations; it says so when your documents don't
    cover a question), streaming chat in the notebook UI, upload/ingest, hybrid

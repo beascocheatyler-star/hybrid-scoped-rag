@@ -180,6 +180,10 @@ class Grounder:
             if best_n and best >= UNMARKED_SUPPORT and numbers_ok(clean, [self.passages[best_n - 1]]):
                 return Verdict(_attach(text, best_n), True, True, "auto-cited", best)
             return Verdict(text, False, False, "uncited claim", best)
+        # A bare marker ("[2]", "1 [1]") says nothing: drop it, so a model that
+        # only emits citations falls back to the built-in engine.
+        if not words and not re.search(r"[^\W\d_]", clean):
+            return Verdict(text, False, True, "no content")
         # "Here is what I found: <claim> [1]." - score the claim, not the lead-in.
         head, sep, tail = clean.partition(": ")
         if sep and tail and len(_content(head)) < FILLER_MAX_WORDS and not _DIGITS.search(head):

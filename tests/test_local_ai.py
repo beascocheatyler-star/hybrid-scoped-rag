@@ -401,3 +401,13 @@ def test_api_status_and_chat_with_the_local_model(fake, tmp_path, monkeypatch):
         main.services.close()
         import app.config as config
         config.reset_settings()
+
+
+def test_bare_citation_markers_are_dropped():
+    """A small model that answers just '[2]' or '1 [1]' must not pass the guard
+    (it used to be shown as the answer); an empty report falls back."""
+    g = Grounder(PASS)
+    for bad in ("[2]", "1 [1]", "[1][2]", "2. [1]"):
+        v = g.check(bad)
+        assert not v.keep, (bad, v)
+    assert not Grounder(PASS).run("[2]").kept

@@ -366,7 +366,7 @@ All optional; every value has a working default.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LLM_PROVIDER` | `auto` | `auto` (Anthropic if a key is set, OpenAI-compatible if `OPENAI_BASE_URL` is set, else `local`), `local` (built-in engine, no AI service), `anthropic`, `openai` (Ollama, vLLM), or `none` (answers off, chat returns 503) |
+| `LLM_PROVIDER` | `auto` | `auto` (Anthropic if a key is set, OpenAI-compatible if `OPENAI_BASE_URL` is set, else `local`), `local` (built-in engine, no AI service), `ollama` (a model on this machine via Ollama at `OLLAMA_HOST`; every sentence checked against its cited passage, built-in engine as fallback — see [docs/local-ai.md](docs/local-ai.md)), `anthropic`, `openai` (vLLM or another OpenAI-compatible server), or `none` (answers off, chat returns 503) |
 | `ANTHROPIC_API_KEY` | — | Optional: a hosted model writes the answers |
 | `MODEL` | `claude-opus-5-5` | Generation model (per-task: `MODEL_CHAT`, `MODEL_REWRITE`, `MODEL_STUDIO`, `MODEL_JUDGE`) |
 | `OPENAI_BASE_URL` | — | For `LLM_PROVIDER=openai` |
@@ -380,7 +380,7 @@ All optional; every value has a working default.
 | `EMBEDDING_BACKEND` | `hashing` | `hashing` never downloads anything; `onnx` uses the local neural meaning model in `EMBEDDING_MODEL_DIR` (never downloads); `auto` uses sentence-transformers if installed (downloads a model on first use) |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | e.g. `intfloat/multilingual-e5-small` for multilingual |
 | `QUERY_REWRITE` | `heuristic` | Follow-up condensation: `heuristic`, `llm` or `off` |
-| `MULTI_QUERY` / `RERANKER` | `false` / `off` | Context-only improvements; never change the gate |
+| `MULTI_QUERY` / `RERANKER` | `false` / `off` | Context-only improvements. `RERANKER=onnx` uses the local cross-encoder in `RERANKER_MODEL_DIR`; it can only promote a refused question to *borderline* when its own relevance logit is ≥ `RERANK_RESCUE_FLOOR`, never refuse one |
 | `LONG_CONTEXT_TOKEN_BUDGET` | `0` | Pass all in-scope chunks when they fit (off by default: cost) |
 | `DENSE_RESCUE_FLOOR` | `0.36` | `1.0` disables rescue |
 | `DENSE_RESCUE_TOP_N` | `1` | Dense rescue uses the mean of the top-n scores (the neural model sets 2) |
@@ -388,6 +388,12 @@ All optional; every value has a working default.
 | `QUERY_EXPANSION` | `true` | Swap words absent from the notebook for inflections/synonyms it contains |
 | `EXPANSION_RESCUE_FLOOR` | `0.50` | Expanded relevance that lifts a question to `borderline` |
 | `EMBEDDING_MODEL_DIR` | `models/meaning` | Local ONNX model for `EMBEDDING_BACKEND=onnx` (the optional neural meaning model) |
+| `OLLAMA_HOST` / `OLLAMA_MODEL` | `127.0.0.1:11434` / `qwen2.5:7b-instruct` | For `LLM_PROVIDER=ollama`. Only loopback hosts are accepted (anything else is refused at startup) |
+| `OLLAMA_TIMEOUT` / `OLLAMA_STUDIO_TIMEOUT` | `120` / `600` | Seconds for a whole chat answer / a Studio or guide call; on timeout the built-in engine answers |
+| `OLLAMA_NUM_CTX` | `8192` | Context window requested from Ollama |
+| `MEANING_SUPPORT` | `0.70` | Local-model answers: cosine (neural meaning model) at which a reworded sentence counts as supported by the passage it cites |
+| `RERANKER_MODEL_DIR` | `models/reranker` | Local ONNX cross-encoder for `RERANKER=onnx` |
+| `RERANK_POOL` / `RERANK_RESCUE_FLOOR` | `20` / `0.0` | Candidates the reranker reorders before keeping `TOP_K`; logit at which it may rescue a refused question to borderline (`99` disables) |
 | `TOP_K` | `6` | Passages per answer |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1200` / `200` | Characters |
 | `DATA_DIR` | `./data` | SQLite database (`hsr.sqlite3`) and stored originals |

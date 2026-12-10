@@ -23,6 +23,18 @@
 #     onnxruntime - never the network again. It answers more reworded and
 #     non-English questions (e.g. Spanish/Chinese questions about English
 #     documents). Needs Python 3.10+. Off by default: it is a big download.
+#   * Optional LOCAL AI (--ai): a language model runs ON THIS MAC through
+#     Ollama (http://127.0.0.1:11434, never another machine) and writes the
+#     answers from your retrieved passages. Every sentence it writes is checked
+#     against the passage it cites (numbers must match; unsupported sentences
+#     are dropped before you see them); if Ollama is down, slow or produces
+#     nothing verifiable, the built-in engine answers instead. --ai also turns
+#     on the neural meaning model and a local cross-encoder reranker
+#     (mmarco-mMiniLMv2, ~120 MB, multilingual). Downloads, once: Ollama
+#     (Homebrew, or the official pinned release checked against its sha256),
+#     the model (qwen2.5:7b-instruct, ~4.7 GB; ~1.9 GB 3b model under 16 GB of
+#     RAM) and the two small models. After that everything runs offline.
+#     Needs Python 3.10+ (the script can 'brew install python@3.12').
 #   * Branch: the local engine lands on 'main' when its pull request is merged.
 #     Until then this script detects that 'main' lacks app/core/local_llm.py and
 #     uses the 'feat/local-engine' branch instead. BRANCH=... overrides this.
@@ -40,6 +52,10 @@
 #   --meaning-model     also install the optional neural meaning model (one-time
 #                       ~135 MB download, then offline). Remembered on re-runs.
 #   --no-meaning-model  go back to the built-in meaning model only
+#   --ai           local AI answers: Ollama + a local model + the neural meaning
+#                  model + the local reranker (one-time ~5 GB of downloads, then
+#                  offline). Remembered on re-runs.
+#   --no-ai        go back to the built-in extractive engine
 #   -y, --yes      do not ask before installing Python with Homebrew
 #   -h, --help     show this help
 #
@@ -53,6 +69,8 @@
 #   KEEP_ANTHROPIC_SDK=1              also pip-install the 'anthropic' package
 #                                     (default: skipped - never needed offline)
 #   SKIP_OS_CHECK=1                   allow running on non-macOS (testing only)
+#   OLLAMA_MODEL=qwen2.5:7b-instruct  model for --ai (default picked by RAM)
+#   OLLAMA_BIN=/path/to/ollama        use this Ollama binary
 #
 # RE-RUNNING IS SAFE: it pulls (fast-forward only), reuses the venv, skips pip
 # when requirements.txt is unchanged, rewrites .env and start-local.sh, and only
@@ -90,6 +108,26 @@ tokenizer_config.json:3f5961b9ac86288cccdb97f32fb848d6187c78e1603958c53f3ea1f296
 special_tokens_map.json:06e405a36dfe4b9604f484f6a1e619af1a7f7d09e34a8555eb0b77b66318067f
 onnx/model_quantized.onnx:66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc"
 
+AI=""          # "", "on" or "off" (empty = keep the previous choice; default off)
+OLLAMA_MODEL="${OLLAMA_MODEL:-}"
+OLLAMA_BIN="${OLLAMA_BIN:-}"
+OLLAMA_ADDR="127.0.0.1:11434"   # loopback only; the app refuses anything else
+# Pinned Ollama release for Macs without Homebrew (CLI + server, no app, no
+# auto-updater), checked against the sha256 published with the release.
+OLLAMA_VERSION="v0.40.21"
+OLLAMA_TGZ_SHA="f6eb3742fafa6ed9bfe337ddcb8047a4fc369bb75f4eb4097761624e19c012ac"
+
+# The local reranker (multilingual cross-encoder), pinned with checksums. The
+# int8 ONNX file is CPU-specific: arm64 for Apple Silicon, avx2 for Intel.
+RR_REPO="cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+RR_REV="1427fd652930e4ba29e8149678df786c240d8825"
+RR_FILES="config.json:cc2cfe51aa3fd759d21d21acf5dfd6994aa67a3c9210636d22e143699d336c77
+tokenizer.json:62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626
+tokenizer_config.json:e7fbfbfa6347b4e414c1cee50d142e2c2f9a895dad68b068ae83a8b564c3837e
+special_tokens_map.json:378eb3bf733eb16e65792d7e3fda5b8a4631387ca04d2015199c4d4f22ae554d"
+RR_ONNX_ARM="onnx/model_qint8_arm64.onnx:1825907d6c1a9001ff78124780bbde20a614a8c3df3b63409cf3c72c6fe5c8b4"
+RR_ONNX_X86="onnx/model_quint8_avx2.onnx:6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b"
+
 MIN_MINOR=9    # Python 3.9 is in the repo's CI matrix (.github/workflows/tests.yml)
 MAX_MINOR=13   # 3.12 is the newest in CI; 3.13 passes the test suite locally. 3.14+ untested.
 
@@ -113,6 +151,8 @@ while [ $# -gt 0 ]; do
     --host)      [ $# -ge 2 ] || die "--host needs an address"; HOST="$2"; shift ;;
     --meaning-model)    MEANING=on ;;
     --no-meaning-model) MEANING=off ;;
+    --ai)        AI=on ;;
+    --no-ai)     AI=off ;;
     -y|--yes)    ASSUME_YES=1 ;;
     -h|--help)   usage; exit 0 ;;
     *)           die "Unknown option: $1 (try --help)" ;;
@@ -226,6 +266,58 @@ if [ -z "$PY" ]; then
 fi
 ok "using $PY ($("$PY" --version 2>&1))"
 
+# The neural meaning model, the reranker and --ai need Python 3.10+ (onnxruntime).
+# Earlier choices are remembered next to the virtualenv.
+VENV="$INSTALL_DIR/.venv"
+if [ -z "$AI" ]; then
+  if [ -f "$VENV/.hsr-ai" ]; then AI=on; else AI=off; fi
+fi
+if [ "$AI" = "on" ]; then MEANING=on; fi
+if [ -z "$MEANING" ]; then
+  if [ -f "$VENV/.hsr-meaning-model" ]; then MEANING=on; else MEANING=off; fi
+fi
+py_minor() { "$1" -c 'import sys;print(sys.version_info[1])' 2>/dev/null || echo 0; }
+find_python_310() {
+  local c d
+  for c in python3.12 python3.13 python3.11 python3.10 python3; do
+    if command -v "$c" >/dev/null 2>&1; then
+      d="$(command -v "$c")"
+      if py_ok "$d" && [ "$(py_minor "$d")" -ge 10 ]; then echo "$d"; return 0; fi
+    fi
+  done
+  for c in 3.12 3.13 3.11 3.10; do
+    for d in "/Library/Frameworks/Python.framework/Versions/$c/bin/python3" \
+             "/opt/homebrew/opt/python@$c/bin/python$c" "/usr/local/opt/python@$c/bin/python$c"; do
+      if [ -x "$d" ] && py_ok "$d"; then echo "$d"; return 0; fi
+    done
+  done
+  return 1
+}
+if { [ "$MEANING" = "on" ] || [ "$AI" = "on" ]; } && [ "$(py_minor "$PY")" -lt 10 ]; then
+  P310="$(find_python_310 || true)"
+  if [ -z "$P310" ] && command -v brew >/dev/null 2>&1; then
+    answer="n"
+    if [ "$ASSUME_YES" = "1" ] || [ "$AI" = "on" ]; then
+      answer="y"
+    elif [ -t 0 ]; then
+      printf '    The neural models need Python 3.10+. Install Python 3.12 with Homebrew now? [y/N] '
+      read -r answer || answer="n"
+    fi
+    case "$answer" in
+      y|Y|yes|YES) say "    brew install python@3.12 ..."; brew install python@3.12 || warn "brew install python@3.12 failed" ;;
+    esac
+    P310="$(find_python_310 || true)"
+  fi
+  if [ -n "$P310" ]; then
+    PY="$P310"
+    ok "using $PY ($("$PY" --version 2>&1)) for the neural models"
+  else
+    warn "the neural models and --ai need Python 3.10+; none found (install one: brew install python@3.12)."
+    warn "continuing with the built-in engine and meaning model (everything else works)."
+    MEANING=off; AI=off
+  fi
+fi
+
 # ----------------------------- 3. get / update the code ----------------------
 # pick_branch <git dir>: with BRANCH unset, use main if origin/main has the local
 # engine, else feat/local-engine if the remote has it, else main.
@@ -294,10 +386,12 @@ done
 
 # ----------------------------- 4. virtualenv + dependencies ------------------
 step "Python environment (.venv)"
-VENV="$INSTALL_DIR/.venv"
 VPY="$VENV/bin/python"
 if [ -x "$VPY" ] && ! py_ok "$VPY"; then
   warn "existing .venv is unusable or an unsupported Python; recreating it."
+  rm -rf "$VENV"
+elif [ -x "$VPY" ] && [ "$(py_minor "$PY")" -ge 10 ] && [ "$(py_minor "$VPY")" -lt 10 ]; then
+  ok "upgrading .venv to $("$PY" --version 2>&1) for the neural models (your data is kept)"
   rm -rf "$VENV"
 fi
 if [ ! -x "$VPY" ]; then
@@ -339,9 +433,6 @@ fi
 step "Meaning model"
 MM_DIR="$INSTALL_DIR/models/meaning"
 MM_MARK="$VENV/.hsr-meaning-model"
-if [ -z "$MEANING" ]; then
-  if [ -f "$MM_MARK" ]; then MEANING=on; else MEANING=off; fi
-fi
 if "$VPY" -c "import numpy" >/dev/null 2>&1 && [ -f app/core/semantic.py ]; then
   ok "built-in meaning model: on (learned from your documents, no download)"
 else
@@ -426,6 +517,177 @@ else
   ok "neural meaning model: off (add --meaning-model for reworded/non-English questions)"
 fi
 
+# ----------------------------- 4c. local AI (--ai) -----------------------------
+RR_DIR="$INSTALL_DIR/models/reranker"
+AI_MARK="$VENV/.hsr-ai"
+RERANK=off
+LLM_PROV=local
+OLLAMA_LOG="$INSTALL_DIR/data/ollama.log"
+
+download_pinned() {  # download_pinned <repo> <rev> <dir> <lines "path:sha256">
+  local repo="$1" rev="$2" dir="$3" line rel want got
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    rel="${line%%:*}"; want="${line##*:}"
+    mkdir -p "$(dirname "$dir/$rel")"
+    if [ -f "$dir/$rel" ] && [ "$(sha256_of "$dir/$rel")" = "$want" ]; then continue; fi
+    say "    Downloading $rel (one time)..."
+    curl -fL -# --retry 3 --retry-delay 2 --connect-timeout 20 -o "$dir/$rel.part" \
+      "https://huggingface.co/$repo/resolve/$rev/$rel" \
+      || { warn "download of $rel failed."; rm -f "$dir/$rel.part"; return 1; }
+    got="$(sha256_of "$dir/$rel.part")"
+    if [ "$got" != "$want" ]; then
+      rm -f "$dir/$rel.part"; warn "checksum mismatch for $rel (got $got)."; return 1
+    fi
+    mv "$dir/$rel.part" "$dir/$rel"
+  done <<DLEOF
+$4
+DLEOF
+}
+
+install_reranker() {  # 0 = installed and verified offline
+  local onnx
+  [ -f app/core/rerank.py ] || { warn "this checkout has no local reranker (app/core/rerank.py)."; return 1; }
+  case "$(uname -m)" in arm64|aarch64) onnx="$RR_ONNX_ARM" ;; *) onnx="$RR_ONNX_X86" ;; esac
+  download_pinned "$RR_REPO" "$RR_REV" "$RR_DIR" "$RR_FILES
+$onnx" || return 1
+  printf '%s\n' "$RR_REPO" > "$RR_DIR/model_id.txt"
+  if RERANKER_MODEL_DIR="$RR_DIR" "$VPY" - <<'PYEOF'
+import socket
+def _no_net(*a, **k):
+    raise OSError("network disabled during the reranker check")
+socket.socket.connect = _no_net
+socket.create_connection = _no_net
+from app.core.rerank import OnnxCrossEncoder
+r = OnnxCrossEncoder()
+s = r.scores("Where can I get free tutoring?", [
+    "Late assignments lose 10 percentage points per calendar day.",
+    "The CS Tutoring Center is in Comal 140, free and walk-in."])
+assert s[1] > s[0], "reranker output looks wrong"
+print("    ok: reranker loads offline: %s (%s)" % (r.name, r.onnx_file))
+PYEOF
+  then return 0; fi
+  warn "the reranker did not load offline."
+  return 1
+}
+
+ram_gb() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    echo $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
+  else
+    awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0
+  fi
+}
+
+find_ollama() {
+  local d
+  if [ -n "$OLLAMA_BIN" ] && [ -x "$OLLAMA_BIN" ]; then echo "$OLLAMA_BIN"; return 0; fi
+  if command -v ollama >/dev/null 2>&1; then command -v ollama; return 0; fi
+  for d in /Applications/Ollama.app/Contents/Resources/ollama /opt/homebrew/bin/ollama \
+           /usr/local/bin/ollama "$INSTALL_DIR/tools/ollama/ollama"; do
+    if [ -x "$d" ]; then echo "$d"; return 0; fi
+  done
+  return 1
+}
+
+install_ollama() {  # prints the binary path
+  local t got
+  if command -v brew >/dev/null 2>&1 && [ "$(uname -s)" = "Darwin" ]; then
+    say "    Installing Ollama with Homebrew (brew install ollama)..." >&2
+    if brew install ollama >&2; then find_ollama; return $?; fi
+    warn "brew install ollama failed; trying the official release instead."
+  fi
+  if [ "$(uname -s)" != "Darwin" ]; then
+    warn "automatic Ollama install is for macOS; install it from https://ollama.com/download and re-run."
+    return 1
+  fi
+  # Official release from GitHub, pinned and checked against its published
+  # sha256 - no install script is piped into a shell.
+  t="$INSTALL_DIR/tools/ollama"
+  mkdir -p "$t"
+  say "    Downloading Ollama $OLLAMA_VERSION for macOS (~190 MB, one time)..." >&2
+  curl -fL -# --retry 3 --connect-timeout 20 -o "$t/ollama-darwin.tgz.part" \
+    "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-darwin.tgz" >&2 \
+    || { warn "Ollama download failed."; rm -f "$t/ollama-darwin.tgz.part"; return 1; }
+  got="$(sha256_of "$t/ollama-darwin.tgz.part")"
+  if [ "$got" != "$OLLAMA_TGZ_SHA" ]; then
+    rm -f "$t/ollama-darwin.tgz.part"; warn "Ollama checksum mismatch (got $got)."; return 1
+  fi
+  tar -xzf "$t/ollama-darwin.tgz.part" -C "$t" && rm -f "$t/ollama-darwin.tgz.part"
+  if command -v codesign >/dev/null 2>&1 && ! codesign --verify "$t/ollama" >/dev/null 2>&1; then
+    warn "the Ollama binary's code signature did not verify."; return 1
+  fi
+  echo "$t/ollama"
+}
+
+ollama_up() { curl -fsS --max-time 2 "http://$OLLAMA_ADDR/api/version" >/dev/null 2>&1; }
+
+start_ollama() {  # start "ollama serve" on loopback if nothing answers yet
+  local i=0
+  if ollama_up; then return 0; fi
+  mkdir -p "$(dirname "$OLLAMA_LOG")"
+  OLLAMA_HOST="$OLLAMA_ADDR" OLLAMA_NUM_PARALLEL=2 nohup "$OLLAMA" serve >> "$OLLAMA_LOG" 2>&1 &
+  while [ "$i" -lt 30 ]; do
+    if ollama_up; then return 0; fi
+    sleep 1; i=$((i + 1))
+  done
+  warn "Ollama did not start (see $OLLAMA_LOG)."
+  return 1
+}
+
+has_model() {
+  OLLAMA_HOST="$OLLAMA_ADDR" "$OLLAMA" list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$1"
+}
+
+setup_ai() {  # 0 = Ollama running with the model, reranker installed
+  local gb
+  if ! grep -q 'class OllamaLLM' app/core/llm.py 2>/dev/null; then
+    warn "this checkout has no local-model support (app/core/llm.py)."; return 1
+  fi
+  if [ "$EMB_BACKEND" != "onnx" ]; then
+    warn "--ai needs the neural meaning model, which did not install."; return 1
+  fi
+  install_reranker || return 1
+  OLLAMA="$(find_ollama || install_ollama || true)"
+  if [ -z "$OLLAMA" ] || [ ! -x "$OLLAMA" ]; then warn "Ollama is not available."; return 1; fi
+  ok "Ollama: $OLLAMA ($("$OLLAMA" --version 2>/dev/null | tail -n 1 | awk '{print $NF}'))"
+  start_ollama || return 1
+  ok "Ollama is running on http://$OLLAMA_ADDR (this machine only)"
+  if [ -z "$OLLAMA_MODEL" ]; then
+    gb="$(ram_gb)"
+    if [ "${gb:-0}" -ge 16 ]; then OLLAMA_MODEL="qwen2.5:7b-instruct"; else OLLAMA_MODEL="qwen2.5:3b-instruct"; fi
+    ok "memory: ${gb} GB -> model $OLLAMA_MODEL"
+  fi
+  if has_model "$OLLAMA_MODEL"; then
+    ok "model $OLLAMA_MODEL already downloaded"
+  else
+    case "$OLLAMA_MODEL" in
+      qwen2.5:7b-instruct) say "    Downloading $OLLAMA_MODEL (~4.7 GB, one time; this can take a while)..." ;;
+      qwen2.5:3b-instruct) say "    Downloading $OLLAMA_MODEL (~1.9 GB, one time)..." ;;
+      *) say "    Downloading $OLLAMA_MODEL (one time)..." ;;
+    esac
+    OLLAMA_HOST="$OLLAMA_ADDR" "$OLLAMA" pull "$OLLAMA_MODEL" || { warn "ollama pull $OLLAMA_MODEL failed."; return 1; }
+    has_model "$OLLAMA_MODEL" || { warn "model $OLLAMA_MODEL is not listed after the download."; return 1; }
+  fi
+  return 0
+}
+
+OLLAMA=""
+if [ "$AI" = "on" ]; then
+  step "Local AI (Ollama + reranker)"
+  if setup_ai; then
+    RERANK=onnx; LLM_PROV=ollama
+    : > "$AI_MARK"
+    ok "local AI: on ($OLLAMA_MODEL writes answers; every sentence is checked against its source)"
+  else
+    rm -f "$AI_MARK"
+    warn "continuing with the built-in engine (everything else works). Fix the problem above and re-run with --ai."
+  fi
+else
+  rm -f "$AI_MARK"
+fi
+[ -n "$OLLAMA_MODEL" ] || OLLAMA_MODEL="qwen2.5:7b-instruct"
+
 # ----------------------------- 5. local-mode configuration -------------------
 step "Writing local-only configuration"
 DATA_DIR_PATH="$INSTALL_DIR/data"
@@ -440,11 +702,15 @@ cat <<EOF
 # (Re-running the script rewrites this file; edit start-local.sh's copy of these
 # values too if you change something by hand, because real env vars win.)
 
-# --- answers: the built-in local engine (app/core/local_llm.py) --------------
-# LLM_PROVIDER=local => get_llm() returns LocalLLM for chat and None for every
-# other task, so Studio/guides/overview use their extractive builders. No AI
-# service, no model, no network.
-LLM_PROVIDER=local
+# --- answers -------------------------------------------------------------------
+# local  = the built-in engine (app/core/local_llm.py): no model, no network;
+#          Studio/guides/overview use their extractive builders.
+# ollama = (--ai) a model on THIS machine via Ollama at 127.0.0.1 writes the
+#          answers, checked sentence by sentence (app/core/grounding.py); the
+#          built-in engine is the fallback. The app refuses non-loopback hosts.
+LLM_PROVIDER=$LLM_PROV
+OLLAMA_HOST=$OLLAMA_ADDR
+OLLAMA_MODEL=$OLLAMA_MODEL
 OPENAI_BASE_URL=
 OPENAI_API_KEY=
 # Blank on purpose. Never put a key here in local mode.
@@ -467,11 +733,14 @@ SEMANTIC_WEIGHT=1.0
 QUERY_EXPANSION=true
 QUERY_REWRITE=heuristic
 MULTI_QUERY=false
-RERANKER=off
+# 'onnx' = the local cross-encoder installed by --ai (after the scope gate).
+RERANKER=$RERANK
+RERANKER_MODEL_DIR=$RR_DIR
 
 # --- sources / guides -----------------------------------------------------------
-# In local mode guides/overviews are built extractively (app/core/guide.py,
-# app/core/overview.py), so SOURCE_GUIDES=true makes no external call.
+# Guides/overviews are built extractively, or by the local model with --ai
+# (app/core/guide.py, app/core/overview.py); SOURCE_GUIDES=true makes no
+# external call either way.
 SOURCE_GUIDES=true
 
 # --- storage / behaviour ------------------------------------------------------
@@ -494,22 +763,30 @@ ok "wrote $INSTALL_DIR/.env"
 # shell has ANTHROPIC_API_KEY / OPENAI_API_KEY exported.
 cat > start-local.sh <<EOF
 #!/usr/bin/env bash
-# Generated by hsr-local-setup.sh - starts hybrid-scoped-rag with NO AI services.
+# Generated by hsr-local-setup.sh - starts hybrid-scoped-rag with NO cloud AI.
 set -euo pipefail
 cd "$INSTALL_DIR"
 HOST="\${HOST:-$HOST}"
 PORT="\${PORT:-$PORT}"
+if [ "$LLM_PROV" = "ollama" ] && ! curl -fsS --max-time 2 "http://$OLLAMA_ADDR/api/version" >/dev/null 2>&1; then
+  if [ -x "$OLLAMA" ]; then
+    echo "Starting Ollama on $OLLAMA_ADDR (log: $OLLAMA_LOG)"
+    OLLAMA_HOST="$OLLAMA_ADDR" OLLAMA_NUM_PARALLEL=2 nohup "$OLLAMA" serve >> "$OLLAMA_LOG" 2>&1 &
+  else
+    echo "Ollama is not running; answers come from the built-in engine until it is."
+  fi
+fi
 # Remove any AI credentials/endpoints from this process (real env vars would
 # otherwise override .env: app/__init__.py).
 unset ANTHROPIC_API_KEY OPENAI_API_KEY OPENAI_BASE_URL STT_API_KEY STT_BASE_URL STT_MODEL
 export ANTHROPIC_API_KEY="" OPENAI_API_KEY="" OPENAI_BASE_URL=""
-export LLM_PROVIDER=local STT_PROVIDER=faster-whisper
+export LLM_PROVIDER=$LLM_PROV OLLAMA_HOST=$OLLAMA_ADDR OLLAMA_MODEL=$OLLAMA_MODEL STT_PROVIDER=faster-whisper
 export EMBEDDING_BACKEND=$EMB_BACKEND EMBEDDING_MODEL_DIR="$MM_DIR" EMBEDDING_DIMENSIONS=1024
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSION=true
-export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=off
+export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=$RERANK RERANKER_MODEL_DIR="$RR_DIR"
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
 export DATA_DIR="$DATA_DIR_PATH"
-echo "Hybrid Scoped RAG (local mode, no AI) -> http://\$HOST:\$PORT   (Ctrl-C to stop)"
+echo "Hybrid Scoped RAG (local mode, answers: $LLM_PROV) -> http://\$HOST:\$PORT   (Ctrl-C to stop)"
 exec "$VPY" -m uvicorn app.main:app --host "\$HOST" --port "\$PORT"
 EOF
 chmod +x start-local.sh
@@ -518,10 +795,10 @@ ok "wrote $INSTALL_DIR/start-local.sh"
 # Apply the same environment to THIS process for the self-test below.
 unset ANTHROPIC_API_KEY OPENAI_API_KEY OPENAI_BASE_URL STT_API_KEY STT_BASE_URL STT_MODEL
 export ANTHROPIC_API_KEY="" OPENAI_API_KEY="" OPENAI_BASE_URL=""
-export LLM_PROVIDER=local STT_PROVIDER=faster-whisper
+export LLM_PROVIDER=$LLM_PROV OLLAMA_HOST=$OLLAMA_ADDR OLLAMA_MODEL=$OLLAMA_MODEL STT_PROVIDER=faster-whisper
 export EMBEDDING_BACKEND=$EMB_BACKEND EMBEDDING_MODEL_DIR="$MM_DIR" EMBEDDING_DIMENSIONS=1024
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSION=true
-export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=off
+export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=$RERANK RERANKER_MODEL_DIR="$RR_DIR"
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
 export DATA_DIR="$DATA_DIR_PATH"
 
@@ -595,10 +872,10 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
     *) die "unexpected embedder '$EMB' - expected $EMB_BACKEND";;
   esac
   if [ "$HAS_ENGINE" = "1" ]; then
-    if [ "$LLMP" = "local" ] && [ "$LLMC" = "True" ]; then
-      ok "answers: built-in local engine ($(printf '%s' "$STATUS_JSON" | json_get 'd["model"]')), no AI service"
+    if [ "$LLMP" = "$LLM_PROV" ] && [ "$LLMC" = "True" ]; then
+      ok "answers: $(printf '%s' "$STATUS_JSON" | json_get 'd["answer_engine"]')"
     else
-      die "expected llm_provider=local, got '$LLMP' (llm_configured=$LLMC)"
+      die "expected llm_provider=$LLM_PROV, got '$LLMP' (llm_configured=$LLMC)"
     fi
   elif [ "$LLMC" = "False" ]; then
     ok "LLM configured: False (no local engine on this branch)"
@@ -626,7 +903,7 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
       done
       SAMPLE_COUNT="$(curl -fsS "$BASE_URL/api/status" | json_get 'd["documents"]')"
       ok "meaning model: $(curl -fsS "$BASE_URL/api/status" | json_get 'd["retrieval"].get("meaning_model", "n/a")')"
-      ok "ingested $SAMPLE_COUNT example documents ($(curl -fsS "$BASE_URL/api/status" | json_get 'd["chunks"]') chunks), guides built extractively"
+      ok "ingested $SAMPLE_COUNT example documents ($(curl -fsS "$BASE_URL/api/status" | json_get 'd["chunks"]') chunks), guides $( [ "$LLM_PROV" = "ollama" ] && printf "being written by the local model in the background" || printf "built extractively" )"
     else
       ok "library already has $DOCS document(s); not adding samples"
     fi
@@ -652,12 +929,18 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
       else
         Q='{"message":"What is this document about?"}'
       fi
-      CHAT_CODE="$(curl -s -o "$TMP_DIR/chat.json" -w '%{http_code}' --max-time 60 \
+      if [ "$LLM_PROV" = "ollama" ]; then
+        # Load the model into memory first so the timed checks below measure answers.
+        say "    Loading $OLLAMA_MODEL into memory (first time can take a minute)..."
+        curl -fsS --max-time 600 -d "{\"model\":\"$OLLAMA_MODEL\",\"prompt\":\"\",\"keep_alive\":\"30m\"}" \
+          "http://$OLLAMA_ADDR/api/generate" >/dev/null 2>&1 || warn "could not pre-load $OLLAMA_MODEL"
+      fi
+      CHAT_CODE="$(curl -s -o "$TMP_DIR/chat.json" -w '%{http_code}' --max-time 300 \
         -H 'Content-Type: application/json' -d "$Q" "$BASE_URL/api/chat" || true)"
       [ "$CHAT_CODE" = "200" ] || die "chat returned HTTP $CHAT_CODE: $(head -c 300 "$TMP_DIR/chat.json" 2>/dev/null)"
-      CHAT_OK="$(json_get 'int(d.get("in_scope") is True and d.get("model") == "local-extractive-v1" and any(c in d.get("answer","") for c in ("[1]","[2]","[3]")) and len(d.get("citations") or []) > 0)' < "$TMP_DIR/chat.json")"
+      CHAT_OK="$(json_get 'int(d.get("in_scope") is True and any(c in d.get("answer","") for c in ("[1]","[2]","[3]")) and len(d.get("citations") or []) > 0)' < "$TMP_DIR/chat.json")"
       if [ "$CHAT_OK" = "1" ]; then
-        ok "chat answered from your documents (HTTP 200, local engine, with citations):"
+        ok "chat answered from your documents (HTTP 200, $(json_get 'd.get("model")' < "$TMP_DIR/chat.json"), with citations):"
         json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/chat.json"
       elif [ "$DO_SAMPLE" = "1" ] && [ "$SAMPLE_COUNT" != "0" ]; then
         die "expected a cited local answer, got: $(head -c 300 "$TMP_DIR/chat.json")"
@@ -671,21 +954,29 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
     HAS_SAMPLES="$(curl -fsS "$BASE_URL/api/documents" | json_get 'int(any(x.get("name") == "cs1428_syllabus.md" for x in d) and any(x.get("name") == "returns_and_shipping.md" for x in d))' 2>/dev/null || echo 0)"
     if [ "$HAS_ENGINE" = "1" ] && [ "$HAS_SAMPLES" = "1" ] && [ -f app/core/semantic.py ]; then
       PQS="Is ChatGPT allowed?|prohibited
-Where can I get free tutoring?|Tutoring Center"
+Where can I get free tutoring?|Comal 140"
       if [ "$EMB_BACKEND" = "onnx" ]; then
         PQS="$PQS
-¿Cuándo es el examen final?|May 11"
+¿Cuándo es el examen final?|11"
       fi
+      if [ "$LLM_PROV" = "ollama" ]; then
+        # A model may say "not allowed" instead of quoting "prohibited".
+        PQS="Where can I get free tutoring?|Comal 140
+¿Cuándo es el examen final?|11"
+      fi
+      AI_WROTE=0
       while IFS= read -r PLINE; do
         [ -n "$PLINE" ] || continue
         PQ="${PLINE%%|*}"; PWANT="${PLINE##*|}"
         PBODY="$("$VPY" -c 'import json,sys; print(json.dumps({"message": sys.argv[1]}))' "$PQ")"
-        P_CODE="$(curl -s -o "$TMP_DIR/para.json" -w '%{http_code}' --max-time 60 \
+        P_CODE="$(curl -s -o "$TMP_DIR/para.json" -w '%{http_code}' --max-time 300 \
           -H 'Content-Type: application/json' -d "$PBODY" "$BASE_URL/api/chat" || true)"
         [ "$P_CODE" = "200" ] || die "reworded question returned HTTP $P_CODE"
         P_OK="$(json_get "int(d.get('in_scope') is True and len(d.get('citations') or []) > 0 and '[' in d.get('answer','') and $("$VPY" -c 'import sys;print(repr(sys.argv[1]))' "$PWANT") in d.get('answer',''))" < "$TMP_DIR/para.json")"
         if [ "$P_OK" = "1" ]; then
-          ok "reworded question answered with citations: \"$PQ\""
+          P_MODEL="$(json_get 'd.get("model") or "?"' < "$TMP_DIR/para.json")"
+          case "$P_MODEL" in ollama:*) AI_WROTE=1 ;; esac
+          ok "reworded question answered with citations ($P_MODEL): \"$PQ\""
           json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/para.json"
         else
           die "expected a cited answer mentioning '$PWANT' to \"$PQ\", got: $(head -c 300 "$TMP_DIR/para.json")"
@@ -693,6 +984,20 @@ Where can I get free tutoring?|Tutoring Center"
       done <<PQEOF
 $PQS
 PQEOF
+      if [ "$LLM_PROV" = "ollama" ]; then
+        if [ "$AI_WROTE" != "1" ]; then
+          # The model may still have been busy writing the example guides
+          # (a chat answer that takes longer than OLLAMA_TIMEOUT falls back).
+          warn "the local model did not answer in time; asking once more"
+          curl -s -o "$TMP_DIR/para.json" --max-time 300 -H 'Content-Type: application/json' \
+            -d '{"message": "Where can I get free tutoring?"}' "$BASE_URL/api/chat" || true
+          case "$(json_get 'd.get("model") or "?"' < "$TMP_DIR/para.json" 2>/dev/null)" in
+            ollama:*) AI_WROTE=1; json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/para.json" ;;
+          esac
+        fi
+        [ "$AI_WROTE" = "1" ] || die "--ai: no reworded question was answered by $OLLAMA_MODEL (all fell back to the built-in engine). See $OLLAMA_LOG."
+        ok "local AI wrote verified, cited answers ($OLLAMA_MODEL via Ollama on $OLLAMA_ADDR)"
+      fi
     fi
     OFF_CODE="$(curl -s -o "$TMP_DIR/off.json" -w '%{http_code}' --max-time 30 -H 'Content-Type: application/json' \
       -d '{"message":"Who won the Super Bowl in 1999?"}' "$BASE_URL/api/chat" || true)"
@@ -715,7 +1020,7 @@ fi
 cat <<EOF
 
 =============================================================================
- Setup complete - hybrid-scoped-rag runs locally with no AI services.
+ Setup complete - hybrid-scoped-rag runs on this machine, no cloud AI.
 
  Open in your browser:   http://$CHECK_HOST:$PORT/          (notebook UI)
                          http://$CHECK_HOST:$PORT/classic   (single-corpus UI)
@@ -725,11 +1030,11 @@ cat <<EOF
  Update later:           re-run this script (it pulls, then reuses everything)
 
  Meaning model: built in (learned from your documents)$( [ "$EMB_BACKEND" = "onnx" ] && printf ' + neural (models/meaning, offline)' )
- Everything runs on this Mac:  chat answers from the built-in local engine
-   (quoted sentences with [n] citations; it says so when your documents don't
-   cover a question), streaming chat in the notebook UI, upload/ingest, hybrid
+ Answers: $( if [ "$LLM_PROV" = "ollama" ]; then printf '%s' "$OLLAMA_MODEL via Ollama on $OLLAMA_ADDR (each sentence checked against its source; built-in engine as fallback); reranker on"; else printf '%s' "built-in local engine (add --ai for written answers by a local model)"; fi )
+ Everything runs on this Mac:  cited chat answers (it says so when your
+   documents don't cover a question), streaming chat in the notebook UI, upload/ingest, hybrid
    search, scoping + the scope gate, source guides, overview, notes, and Studio
-   (extractive reports, tables, mind maps, flashcards, quizzes).
+   ($( [ "$LLM_PROV" = "ollama" ] && printf 'written by the local model' || printf 'extractive' ) reports, tables, mind maps, flashcards, quizzes).
  Not included (they need AI models): audio/video overviews, OCR of scanned
    PDFs/images and audio transcription.
  Branch in use: $(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "$BRANCH")

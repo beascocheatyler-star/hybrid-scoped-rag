@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — local AI (optional, on this machine)
+
+### Added
+- `LLM_PROVIDER=ollama`: a model served by Ollama on 127.0.0.1 writes chat
+  answers from the retrieved passages only. Each sentence is checked before it
+  is shown (`app/core/grounding.py`): valid [n] markers, numbers present in the
+  cited passage, lexical support or (neural meaning model) cosine ≥
+  `MEANING_SUPPORT`; mis-cited sentences are re-cited to the passage that
+  supports them, unsupported ones are dropped. Empty/garbage/unverifiable
+  replies, a stopped server or a timeout fall back to the built-in engine.
+  Streaming shows only verified sentences. Loopback-only host check.
+- Local reranker (`RERANKER=onnx`, `app/core/rerank.py`): pinned multilingual
+  cross-encoder (mmarco-mMiniLMv2-L12), int8 ONNX per CPU, offline; reranks the
+  top `RERANK_POOL`; one-way gate rescue at logit ≥ 0.
+- `/api/status` names the local model and whether Ollama answers, plus the
+  reranker.
+- Eval: `eval/datasets/qa.jsonl` (215 questions: paraphrase, 8 languages,
+  multi-fact; dev/held-out) and `eval/answers_local.py`.
+- Setup script `--ai` / `--no-ai`.
+
 ## Unreleased — local meaning model
 
 ### Added

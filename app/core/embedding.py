@@ -237,6 +237,117 @@ class SentenceTransformerEmbedder(Embedder):  # pragma: no cover - optional path
         return [[float(v) for v in vec] for vec in vectors]
 
 
+# --- optional neural meaning model (local ONNX, no torch) -----------------
+
+# Where scripts/hsr-local-setup.sh --meaning-model puts the model: inside the
+# project, so it travels with the install and never needs the network again.
+DEFAULT_MODEL_DIR = "models/meaning"
+
+# Dense-rescue floors measured with eval/run.py (see docs/meaning-model.md),
+# used when the database has no calibration row for the model. Unknown models
+# keep rescue disabled (apply_calibration), as before.
+MEASURED_RESCUE_FLOORS = {
+    "paraphrase-multilingual-minilm-l12-v2": 0.40,
+}
+
+
+def model_dir() -> "Path":
+    import os
+    from pathlib import Path
+    raw = os.getenv("EMBEDDING_MODEL_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(__file__).resolve().parents[2] / DEFAULT_MODEL_DIR
+
+
+class OnnxEmbedder(Embedder):
+    """A small sentence-embedding model (MiniLM / e5-small family) run locally
+    with onnxruntime + tokenizers: no torch, no network. The model directory
+    holds ``onnx/model*.onnx`` (or ``model.onnx``) and ``tokenizer.json``;
+    nothing is downloaded here, ever. Mean pooling + L2 normalisation, as the
+    sentence-transformers models were trained."""
+
+    vector_version = 1
+    max_tokens = 256
+    batch_size = 32
+
+    def __init__(self, directory=None):
+        import json
+        from pathlib import Path
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        d = Path(directory) if directory is not None else model_dir()
+        candidates = [d / "onnx" / "model_quantized.onnx", d / "onnx" / "model.onnx",
+                      d / "model_quantized.onnx", d / "model.onnx"]
+        onnx_path = next((p for p in candidates if p.is_file()), None)
+        tok_path = d / "tokenizer.json"
+        if onnx_path is None or not tok_path.is_file():
+            raise FileNotFoundError(
+                "No ONNX meaning model in {} (expected onnx/model*.onnx and tokenizer.json). "
+                "Run scripts/hsr-local-setup.sh --meaning-model to install one.".format(d))
+        model_id = d.name
+        info = d / "model_id.txt"
+        if info.is_file():
+            model_id = info.read_text(encoding="utf-8").strip() or model_id
+        self.model_id = model_id
+        self._np = np
+        self._tok = Tokenizer.from_file(str(tok_path))
+        self._tok.enable_truncation(max_length=self.max_tokens)
+        pad_id = 0
+        try:
+            cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+            pad_id = int(cfg.get("pad_token_id", 0) or 0)
+        except (OSError, ValueError):
+            pass
+        self._tok.enable_padding(pad_id=pad_id)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, min(4, (__import__("os").cpu_count() or 2)))
+        opts.log_severity_level = 3
+        self._sess = ort.InferenceSession(str(onnx_path), sess_options=opts,
+                                          providers=["CPUExecutionProvider"])
+        self._inputs = {i.name for i in self._sess.get_inputs()}
+        low = model_id.lower()
+        if "e5" in low:
+            self._q_prefix, self._p_prefix = "query: ", "passage: "
+        else:
+            self._q_prefix = self._p_prefix = ""
+        self._lock = threading.Lock()
+        self.name = "onnx:{}".format(model_id.split("/")[-1])
+        self.dimensions = len(self._encode(["dimension probe"])[0])
+        self.rescue_floor = MEASURED_RESCUE_FLOORS.get(model_id.split("/")[-1].lower())
+        self.rescue_top_n = 2
+
+    def embed(self, text: str) -> List[float]:
+        return self.embed_batch([text])[0]
+
+    def embed_query(self, text: str) -> List[float]:
+        return self._encode([self._q_prefix + text])[0]
+
+    def embed_batch(self, texts: Sequence[str]) -> List[List[float]]:
+        return self._encode([self._p_prefix + t for t in texts])
+
+    def _encode(self, texts: Sequence[str]) -> List[List[float]]:
+        np = self._np
+        out: List[List[float]] = []
+        for a in range(0, len(texts), self.batch_size):
+            batch = [t if t.strip() else " " for t in texts[a:a + self.batch_size]]
+            with self._lock:
+                enc = self._tok.encode_batch(batch)
+                ids = np.array([e.ids for e in enc], dtype=np.int64)
+                mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
+                feed = {"input_ids": ids, "attention_mask": mask}
+                if "token_type_ids" in self._inputs:
+                    feed["token_type_ids"] = np.zeros_like(ids)
+                hidden = self._sess.run(None, feed)[0]
+            m = mask[:, :, None].astype(np.float32)
+            pooled = (hidden * m).sum(axis=1) / np.maximum(m.sum(axis=1), 1e-9)
+            pooled /= np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)
+            out.extend([float(x) for x in row] for row in pooled)
+        return out
+
+
 _EMBEDDER: Optional[Embedder] = None
 _EMBEDDER_LOCK = threading.Lock()
 
@@ -256,6 +367,14 @@ def build_embedder(backend: str, dimensions: int = DEFAULT_DIMENSIONS) -> Embedd
         # Semantic embeddings when the optional package is installed,
         # hashing otherwise (M3 default).
         choice = "st" if importlib.util.find_spec("sentence_transformers") else "hashing"
+    if choice in {"onnx", "neural", "meaning"}:
+        try:
+            return OnnxEmbedder()
+        except Exception:
+            logger.warning(
+                "Could not load the local ONNX meaning model; falling back to "
+                "the built-in hashing embedder.", exc_info=True)
+            return HashingEmbedder(dimensions)
     if choice in {"sentence-transformers", "sentence_transformers", "st"}:
         try:
             return SentenceTransformerEmbedder(

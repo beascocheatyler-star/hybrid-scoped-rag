@@ -164,7 +164,7 @@ def test_provider_ollama_is_first_class(monkeypatch):
     assert get_llm(s, "chat").base_url == "http://127.0.0.1:11434"
 
 
-@pytest.mark.parametrize("host", ["10.0.0.5:11434", "http://example.com:11434", "0.0.0.0:11434",
+@pytest.mark.parametrize("host", ["10.0.0.5:11434", "http://example.com:11434", "ftp://127.0.0.1",
                                   "http://192.168.1.2"])
 def test_only_this_machine_is_accepted(host, monkeypatch):
     with pytest.raises(ValueError):
@@ -176,9 +176,16 @@ def test_only_this_machine_is_accepted(host, monkeypatch):
     assert get_llm(s, "studio") is None                   # extractive studio
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1:11434", "localhost:11434", "http://127.0.0.1:9"])
+@pytest.mark.parametrize("host", ["127.0.0.1:11434", "localhost:11434", "http://127.0.0.1:9",
+                                  "0.0.0.0", "0.0.0.0:11434"])
 def test_loopback_forms(host):
+    # 0.0.0.0 is a common *listen* setting for OLLAMA_HOST; as a target it is
+    # this machine, so it is sent to loopback rather than refused.
     assert ollama_base_url(host).startswith("http://127.0.0.1:")
+
+
+def test_ipv6_loopback_is_bracketed():
+    assert ollama_base_url("http://[::1]:11500") == "http://[::1]:11500"
 
 
 def test_available_checks_the_model(fake):

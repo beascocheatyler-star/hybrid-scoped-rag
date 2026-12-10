@@ -255,13 +255,17 @@ def ollama_base_url(host: str = "") -> str:
         raw = "http://" + raw
     u = urllib.parse.urlsplit(raw)
     name = (u.hostname or "").lower()
+    # "0.0.0.0" is how many people set OLLAMA_HOST so the *server* listens on
+    # every interface; as a target it means this machine, so talk to loopback.
+    if name in ("localhost", "0.0.0.0", ""):
+        name = "127.0.0.1"
     if name not in _LOOPBACK and not name.startswith("127."):
         raise ValueError("OLLAMA_HOST must be this machine (127.0.0.1/localhost), got {!r}; "
                          "the local model path never sends documents over the network.".format(host))
-    if name == "0.0.0.0":  # pragma: no cover - rejected above; kept for clarity
-        raise ValueError("OLLAMA_HOST 0.0.0.0 is a listen address, not a target")
-    return "{}://{}:{}".format(u.scheme or "http", "127.0.0.1" if name == "localhost" else u.hostname,
-                               u.port or 11434)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("OLLAMA_HOST must be an http(s) URL, got {!r}".format(host))
+    hostpart = "[{}]".format(name) if ":" in name else name  # IPv6 ::1 needs brackets
+    return "{}://{}:{}".format(u.scheme, hostpart, u.port or 11434)
 
 
 class OllamaLLM:

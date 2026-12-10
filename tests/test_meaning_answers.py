@@ -115,3 +115,16 @@ def test_dense_rescue_top_n_needs_agreement():
                      relevance_floor=0.42, corpus_empty=False, dense_rescue_floor=0.40,
                      dense_rescue_top_n=2)
     assert agree.decision == ScopeDecision.BORDERLINE
+
+
+def test_a_stem_match_inside_a_name_is_not_evidence():
+    """"won't build" must not be answered with "Comal Building"."""
+    passages = [L.Passage(1, "Office hours and location. Office: Comal Building, Room 311.", "syl.md"),
+                L.Passage(2, "Grading of programs. A program that does not compile receives "
+                             "at most 40% of the points.", "syl.md")]
+    r = L.answer_from_passages("What if my code won't build?", passages, HashingEmbedder(256))
+    assert "Comal Building" not in r.text
+    assert L.name_tokens("Office: Comal Building, Room 311.") >= {"comal", "building"}
+    # The same word in the question's own form still counts in full.
+    r2 = L.answer_from_passages("Where is the Comal Building?", passages[:1], HashingEmbedder(256))
+    assert not r2.declined and "Comal Building" in r2.text

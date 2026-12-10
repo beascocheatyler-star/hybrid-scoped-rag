@@ -190,6 +190,20 @@ def stems(text: str) -> List[str]:
     return [_stem(t) for t in _content_tokens(text)]
 
 
+# Two or more capitalised words in a row: a name ("Comal Building", "Royal
+# George"). A question word that reaches such a name only through its stem
+# ("won't BUILD" -> "Comal BUILDING") is a coincidence, not evidence.
+_NAME_RUN = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+
+
+def name_tokens(text: str) -> frozenset:
+    """Lower-cased tokens that sit inside multi-word capitalised names."""
+    out = set()
+    for m in _NAME_RUN.finditer(text):
+        out.update(w.lower() for w in m.group(0).split())
+    return frozenset(out)
+
+
 # Words that shape the question rather than name its subject: "how LONG is a
 # term", "what is the DIFFERENCE between X and Y", "EXPLAIN the policy".
 _MEASURE = frozenset("long many much often far old big large soon late quickly".split())
@@ -250,6 +264,7 @@ class Candidate:
     qmatch: List[str] = field(default_factory=list)   # question stems it contains
     head_only: bool = False
     label_hit: bool = False  # "Label: value" whose label names a question word
+    names: frozenset = frozenset()  # tokens inside multi-word capitalised names
 
 
 def _clean(line: str) -> str:
@@ -352,6 +367,7 @@ def passage_sentences(n: int, text: str, section: str = "", doc: str = "") -> Li
         if len(words) > 90:
             sent = " ".join(words[:90]).rstrip(",;:") + "…"
         out.append(Candidate(n=n, idx=idx, text=sent, stems=stems(sent), table_row=table,
+                             names=name_tokens(sent),
                              context=heading, lead=lead, doc=doc,
                              list_item=(not table) and bool(_BULLET.match(line))))
         lead = False
@@ -466,6 +482,9 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
         texts = [c.text for c in cands]
         svecs = batch(texts) if batch is not None else [embedder.embed(t) for t in texts]
     nbrs = _neighbour_sets(meaning, q)
+    q_surface: Dict[str, set] = {}
+    for w in tokenize(question):
+        q_surface.setdefault(_stem(w), set()).add(w)
     mvec = None
     if meaning is not None and hasattr(meaning, "embed_text"):
         try:
@@ -482,9 +501,18 @@ def score_candidates(question: str, cands: List[Candidate], qtype: str,
         bm = 0.0
         in_head = 0
         matched = []
+        lowered = None
         for t in q:
             syn = _SYNONYMS.get(t, frozenset())
             f = tf[t] or sum(tf[a] for a in syn)
+            if tf[t] and c.names:
+                if lowered is None:
+                    lowered = {w: _stem(w) for w in tokenize(c.text)}
+                forms = {w for w, st in lowered.items() if st == t}
+                if forms and forms <= c.names and not (forms & q_surface.get(t, set())):
+                    # Only a different form, and only inside a name.
+                    cov += 0.3 * idf[t]
+                    continue
             if tf[t]:
                 cov += idf[t]
             elif f:

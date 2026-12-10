@@ -1,0 +1,24 @@
+{"notebook": "support", "question": "Can I pay with PayPal?", "relevant_spans": ["PayPal, and Northwind gift cards"], "kind": "heldout"}
+{"notebook": "support", "question": "Do store gift cards ever run out?", "relevant_spans": ["Gift cards never expire"], "kind": "heldout"}
+{"notebook": "support", "question": "Who covers the postage when I ordered the wrong size?", "relevant_spans": ["$6.95 deducted from refund"], "kind": "heldout"}
+{"notebook": "support", "question": "What if my tracking hasn't moved in a week?", "relevant_spans": ["7 consecutive"], "kind": "heldout"}
+{"notebook": "support", "question": "Can I swap a jacket for another color?", "relevant_spans": ["size and color changes on the same product"], "kind": "heldout"}
+{"notebook": "support", "question": "How long does it take to look at my guarantee request?", "relevant_spans": ["5 business days"], "kind": "heldout"}
+{"notebook": "support", "question": "Is a dog chewing my pack covered under warranty?", "relevant_spans": ["animal damage"], "kind": "heldout"}
+{"notebook": "support", "question": "Who do I contact about a really expensive order problem?", "relevant_spans": ["Tier 2 specialist"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "What happens if I skip a lab?", "relevant_spans": ["costs 2 percentage points"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "Do I have to come to lectures?", "relevant_spans": ["Lecture attendance is not graded"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "How do they detect copied code?", "relevant_spans": ["similarity detection (MOSS)"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "Where is the tutoring center located?", "relevant_spans": ["Comal 140"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "Who should students with a disability get in touch with?", "relevant_spans": ["Office of Disability Services"], "kind": "heldout"}
+{"notebook": "syllabus", "question": "Can I post my homework code on the discussion board?", "relevant_spans": ["Do\n   not post assignment code", "not post assignment code on the board"], "kind": "heldout"}
+{"notebook": "constitution", "question": "How old must a member of the House be?", "relevant_spans": ["twenty five Years"], "kind": "heldout"}
+{"notebook": "constitution", "question": "Who holds the trial when an official is impeached?", "relevant_spans": ["sole Power to try all Impeachments"], "kind": "heldout"}
+{"notebook": "constitution", "question": "Can Congress hand out titles of nobility?", "relevant_spans": ["No Title of Nobility shall be granted"], "kind": "heldout"}
+{"notebook": "constitution", "question": "When can habeas corpus be put on hold?", "relevant_spans": ["Cases of Rebellion or Invasion"], "kind": "heldout"}
+{"notebook": "faraday", "question": "Where did the paraffin come from?", "relevant_spans": ["bogs of Ireland"], "kind": "heldout"}
+{"notebook": "faraday", "question": "Why does a candle drip down its side?", "relevant_spans": ["guttering"], "kind": "heldout"}
+{"notebook": "faraday", "question": "What kind of wick doesn't need trimming?", "relevant_spans": ["plaited wick"], "kind": "heldout"}
+{"notebook": "darwin", "question": "How many of the weed seedlings were killed?", "relevant_spans": ["295"], "kind": "heldout"}
+{"notebook": "darwin", "question": "How much of the bird population died in the cold winter?", "relevant_spans": ["four-fifths of the birds"], "kind": "heldout"}
+{"notebook": "darwin", "question": "At what rate do all living things tend to multiply?", "relevant_spans": ["geometrical ratio"], "kind": "heldout"}

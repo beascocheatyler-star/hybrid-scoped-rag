@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -64,6 +64,8 @@ DIRECTION = {
     "local_citation_precision": True,
     "local_false_answer": False,
     "local_false_decline": False,
+    "local_heldout_gold_cited": True,
+    "recall@6_heldout": True,
 }
 # Wall-clock and prompt size depend on the machine/corpus; reported, not gated.
 UNGATED = {"search_latency_p50_ms", "search_latency_p95_ms", "prompt_tokens_per_answer"}
@@ -143,6 +145,9 @@ def eval_retrieval(nbs, out: Dict, latencies: List[float]) -> None:
     out["retrieval_ndcg@10"] = M.ndcg_at_k(rels, 10)
     for kind, rk in sorted(by_kind.items()):
         out["recall@6_{}".format(kind)] = M.recall_at_k(rk, TOP_K)
+    held = [M.first_relevant_rank([h.chunk.text for h in nbs[r["notebook"]].index.search(
+        r["question"], top_k=10)], r["relevant_spans"]) for r in load("paraphrase_heldout.jsonl")]
+    out["recall@6_heldout"] = M.recall_at_k(held, TOP_K)
     out["_n_retrieval"] = len(rows)
 
 
@@ -308,18 +313,18 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
     misses: List[Dict] = []
     n_cit = n_ok = 0
     rows = load("retrieval.jsonl")
+    heldout = load("paraphrase_heldout.jsonl")
     ok = span = gold = 0
-    by_kind: Dict[str, List[int]] = {}
-    for r in rows:
+    by_kind: Dict[str, List[Tuple[int, int, int]]] = {}
+    for i, r in enumerate(rows + heldout):
+        main_set = i < len(rows)
         store = nbs[r["notebook"]]
         ans = ask(store, r["question"])
-        n_cit += len(ans.verified_citations)
-        n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
+        if main_set:
+            n_cit += len(ans.verified_citations)
+            n_ok += sum(1 for c in ans.verified_citations if not c["weak"])
         a = answered(ans)
-        ok += a
-        by_kind.setdefault(r["kind"], []).append(1 if a else 0)
-        s_hit = a and _states(ans.text, r["relevant_spans"])
-        span += s_hit
+        s_hit = bool(a and _states(ans.text, r["relevant_spans"]))
         g = False
         for c in ans.verified_citations:
             if c["weak"]:
@@ -328,7 +333,11 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
             if ch is not None and M.span_in(ch.text, r["relevant_spans"]):
                 g = True
                 break
-        gold += g
+        by_kind.setdefault(r["kind"], []).append((int(a), int(g), int(s_hit)))
+        if main_set:
+            ok += a
+            span += s_hit
+            gold += g
         if not (s_hit and g):
             misses.append({"q": r["question"], "nb": r["notebook"], "kind": r["kind"],
                            "answered": a, "span": s_hit, "gold": g,
@@ -338,7 +347,13 @@ def eval_local(nbs, out: Dict) -> List[Dict]:
     out["local_span_recall"] = span / len(rows) if rows else None
     out["local_gold_cited"] = gold / len(rows) if rows else None
     for kind, vals in sorted(by_kind.items()):
-        out["_local_answer_rate_{}".format(kind)] = sum(vals) / len(vals)
+        n = len(vals)
+        out["_local_{}".format(kind)] = "answered {}/{}, gold cited {}/{}, fact stated {}/{}".format(
+            sum(v[0] for v in vals), n, sum(v[1] for v in vals), n, sum(v[2] for v in vals), n)
+    hv = by_kind.get("heldout", [])
+    # A paraphrase set written before the meaning-model work, never used to
+    # tune it: the honest estimate for paraphrased questions.
+    out["local_heldout_gold_cited"] = sum(v[1] for v in hv) / len(hv) if hv else None
 
     facts = facts_hit = 0
     for r in load("answers.jsonl"):

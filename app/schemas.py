@@ -181,6 +181,10 @@ class StatusResponse(BaseModel):
     status: str
     llm_configured: bool
     model: str
+    # anthropic | openai | local | none. "local" is the built-in extractive
+    # answer engine: no model, no download, no network.
+    llm_provider: str = "local"
+    answer_engine: str = ""
     documents: int
     chunks: int
     persona: PersonaModel

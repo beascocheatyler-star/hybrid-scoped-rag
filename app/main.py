@@ -15,6 +15,8 @@ from app.api_v2 import create_v2_router
 from app.config import get_settings
 from app.core.embedding import get_embedder
 from app.core.engine import ChatEngine, LLMUnavailableError
+from app.core.llm import get_llm, provider_name
+from app.core.local_llm import LOCAL_MODEL_NAME
 from app.core.extract import SUPPORTED_EXTENSIONS, ExtractionError
 from app.core.guard import classify
 from app.core.metadata import InvalidFilterError, ScopeFilter
@@ -106,10 +108,16 @@ def _parse_scope(
 def status() -> StatusResponse:
     """Health and configuration summary. Safe to call without an API key."""
     persona = personas.current
+    provider = provider_name(settings)
+    local = provider == "local"
     return StatusResponse(
         status="ok",
-        llm_configured=settings.has_api_key,
-        model=settings.model,
+        llm_configured=get_llm(settings, "chat") is not None,
+        model=LOCAL_MODEL_NAME if local else settings.model,
+        llm_provider=provider,
+        answer_engine=("built-in local engine (extractive, cited; no AI service, no network)"
+                       if local else "none (retrieval only)" if provider == "none"
+                       else "{} via {}".format(settings.model, provider)),
         documents=len(store.list_documents()),
         chunks=store.total_chunks,
         persona=PersonaModel(**persona.to_dict()),

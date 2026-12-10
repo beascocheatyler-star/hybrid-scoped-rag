@@ -56,8 +56,13 @@ class Settings:
     model_rewrite: str = field(default_factory=lambda: os.getenv("MODEL_REWRITE", ""))
     model_studio: str = field(default_factory=lambda: os.getenv("MODEL_STUDIO", ""))
     model_judge: str = field(default_factory=lambda: os.getenv("MODEL_JUDGE", ""))
-    # anthropic (default) | openai  (any OpenAI-compatible server: Ollama, vLLM, ...)
-    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "anthropic").lower())
+    # Who writes chat answers:
+    #   auto (default)  anthropic if ANTHROPIC_API_KEY is set, else openai if
+    #                   OPENAI_BASE_URL is set, else the built-in local engine
+    #   local           built-in extractive engine: no model, no download, no network
+    #   anthropic | openai (any OpenAI-compatible server: Ollama, vLLM, ...)
+    #   none            no answers at all (in-scope chat returns 503; retrieval only)
+    llm_provider: str = field(default_factory=lambda: (os.getenv("LLM_PROVIDER", "auto") or "auto").strip().lower())
     openai_base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", ""))
     openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     # Server-side refusal fallback on Anthropic (re-runs a declined request on
@@ -83,8 +88,10 @@ class Settings:
     # Which embedder backs dense retrieval: "hashing" (default, zero
     # dependencies, zero download) or "sentence-transformers" (real semantic
     # vectors, optional install). See app/core/embedding.py.
+    # "auto" still picks sentence-transformers when it is installed, which
+    # downloads a model on first use; the default never downloads anything.
     embedding_backend: str = field(
-        default_factory=lambda: os.getenv("EMBEDDING_BACKEND", "auto")
+        default_factory=lambda: os.getenv("EMBEDDING_BACKEND", "hashing")
     )
     embedding_dimensions: int = field(
         default_factory=lambda: _env_int("EMBEDDING_DIMENSIONS", 1024)
@@ -163,6 +170,18 @@ class Settings:
     @property
     def has_api_key(self) -> bool:
         return bool(self.anthropic_api_key.strip())
+
+    @property
+    def effective_llm_provider(self) -> str:
+        """The provider actually used: ``auto`` resolved, unknown values -> local."""
+        p = (self.llm_provider or "auto").strip().lower()
+        if p == "auto":
+            if self.has_api_key:
+                return "anthropic"
+            if self.openai_base_url.strip():
+                return "openai"
+            return "local"
+        return p if p in {"anthropic", "openai", "local", "none"} else "local"
 
     @property
     def hybrid_enabled(self) -> bool:

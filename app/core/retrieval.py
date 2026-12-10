@@ -254,6 +254,15 @@ class HybridIndex:
                 return 0.0
             return self._total_length / len(self._chunks)
 
+    def chunk_at(self, doc_id: str, position: int) -> Optional[Chunk]:
+        """The chunk of ``doc_id`` at ``position`` (neighbour lookup for
+        small-to-big context expansion), or None."""
+        with self._lock:
+            for chunk in self._chunks:
+                if chunk.doc_id == doc_id and chunk.position == position:
+                    return chunk
+        return None
+
     def doc_ids(self) -> List[str]:
         with self._lock:
             seen: Dict[str, None] = {}

@@ -56,7 +56,16 @@ LLM_PROVIDER=local EMBEDDING_BACKEND=hashing python run.py
 ```
 
 Nothing in that path contacts a server: no AI service, no model download, no
-telemetry. `GET /api/status` reports `"llm_provider": "local"` and the answer
+telemetry.
+
+**Meaning model.** A built-in meaning model (LSA trained on each notebook's own
+text, plus query expansion) is always on and downloads nothing. For questions
+in other languages or with very different wording, add the optional neural
+model: run the setup script with `--meaning-model` (Python 3.10+, one ~130 MB
+download with pinned sha256 checks, then fully offline). See
+[`docs/meaning-model.md`](docs/meaning-model.md) for how it works and the
+measured gains (recall@6 0.872 → 0.896 built-in → 0.960 neural; non-English
+questions answered 0/15 → 5/15 with the neural model; no rise in false-accept). `GET /api/status` reports `"llm_provider": "local"` and the answer
 engine in use.
 
 ### How the local answer engine works
@@ -78,9 +87,9 @@ engine in use.
    the best sentence lacks a key word, it says so instead of guessing.
 
 Measured on the bundled eval (`python -m eval.run --offline`): all 80 lexical
-retrieval questions get a cited answer that cites the gold passage (79/80
-state the gold fact); 6 of 30 paraphrased questions and 0 of 15 non-English
-questions do. 100% of shown citations are supported, none of the 82 off-topic
+retrieval questions get a cited answer that cites the gold passage and states
+the gold fact; 7 of 30 paraphrased questions and 0 of 15 non-English
+questions do (8/30 and 5/15 with the optional neural meaning model). 100% of shown citations are supported, none of the 82 off-topic
 gate questions gets an answer (the gate alone lets 17% through as borderline;
 the engine declines them), and 9.8% of the answerable gate questions are
 declined. It quotes rather than
@@ -225,10 +234,15 @@ raising the floor must never make the bot answer *more* questions.
   source's own sentences, so they can read choppy, cannot combine two facts
   into one sentence, and cannot answer in a language the sources aren't in.
   Paraphrased questions that share few words with the source are declined
-  more often than a hosted model would (lexical questions: 80/80 answered;
-  paraphrases: 8/30; non-English questions: 0/15). Audio/video overviews, OCR and transcription
+  more often than a hosted model would (gold fact stated — lexical: 80/80;
+  paraphrases: 7/30 built-in, 8/30 neural; non-English: 0/15 built-in,
+  5/15 with the optional neural meaning model). Audio/video overviews, OCR and transcription
   need models and are not part of the local engine.
 
+- **The built-in meaning model is small.** LSA learns from the notebook
+  itself, so on a few pages its neighbours are noisy and its gain is modest;
+  the neural model is opt-in and has not been run on a Mac
+  (`docs/meaning-model.md`).
 - **The default embedder is not semantic.** `HashingEmbedder` scores character
   n-gram overlap. It buys robustness to spelling and morphology
   (`enrolment`/`enrollment`, `syllabus`/`syllabi`) which BM25 cannot do at all,
@@ -363,12 +377,17 @@ All optional; every value has a working default.
 | `LEXICAL_WEIGHT` | `1.0` | Set `0` to disable BM25 |
 | `DENSE_WEIGHT` | `1.0` | Set `0` to disable vectors |
 | `RELEVANCE_FLOOR` | `0.42` | Below this, refuse (or a measured row in `calibrations`) |
-| `EMBEDDING_BACKEND` | `hashing` | `hashing` never downloads anything; `auto` uses sentence-transformers if installed (downloads a model on first use) |
+| `EMBEDDING_BACKEND` | `hashing` | `hashing` never downloads anything; `onnx` uses the local neural meaning model in `EMBEDDING_MODEL_DIR` (never downloads); `auto` uses sentence-transformers if installed (downloads a model on first use) |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | e.g. `intfloat/multilingual-e5-small` for multilingual |
 | `QUERY_REWRITE` | `heuristic` | Follow-up condensation: `heuristic`, `llm` or `off` |
 | `MULTI_QUERY` / `RERANKER` | `false` / `off` | Context-only improvements; never change the gate |
 | `LONG_CONTEXT_TOKEN_BUDGET` | `0` | Pass all in-scope chunks when they fit (off by default: cost) |
 | `DENSE_RESCUE_FLOOR` | `0.36` | `1.0` disables rescue |
+| `DENSE_RESCUE_TOP_N` | `1` | Dense rescue uses the mean of the top-n scores (the neural model sets 2) |
+| `SEMANTIC_WEIGHT` | `1.0` | Weight of the built-in meaning model (LSA) in fusion; `0` turns it off |
+| `QUERY_EXPANSION` | `true` | Swap words absent from the notebook for inflections/synonyms it contains |
+| `EXPANSION_RESCUE_FLOOR` | `0.50` | Expanded relevance that lifts a question to `borderline` |
+| `EMBEDDING_MODEL_DIR` | `models/meaning` | Local ONNX model for `EMBEDDING_BACKEND=onnx` (the optional neural meaning model) |
 | `TOP_K` | `6` | Passages per answer |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1200` / `200` | Characters |
 | `DATA_DIR` | `./data` | SQLite database (`hsr.sqlite3`) and stored originals |

@@ -87,7 +87,19 @@ def _content(text: str) -> set:
 
 
 _TRAILING_MARKERS = re.compile(r"([.!?])((?:\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\](?!\())+)")
-_BREAK = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(*#\-])")
+# A sentence ends at . ! ? + whitespace, or at a CJK full stop (。！？, no
+# space needed); _split_seg then checks the next character can start one.
+_BREAK = re.compile(r"(?:(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f])\s*)(?=\S)")
+_OPENERS = frozenset("\"'(*#-\u00bf\u00a1\u00ab\u201c\u2018\u300c")
+
+
+def _starts_sentence(ch: str) -> bool:
+    """Uppercase in any script (É, Ж, Ω), a digit, an opening quote/bracket,
+    or a letter from a caseless script (中, ع, あ). Not a lowercase letter:
+    "approx. three" is one sentence."""
+    if ch.isdigit() or ch in _OPENERS or ch.isupper():
+        return True
+    return ch.isalpha() and not ch.islower()
 _LIST_START = re.compile(r"^\s*(?:[-*+]\s|#{1,6}\s|\||\d+[.)]\s)")
 
 
@@ -126,6 +138,8 @@ def _split_seg(seg: str) -> List[str]:
     parts: List[str] = []
     start = 0
     for m in _BREAK.finditer(seg):
+        if m.end() >= len(seg) or m.end() <= start or not _starts_sentence(seg[m.end()]):
+            continue
         before = seg[start:m.start()].rstrip()
         word = before.rsplit(None, 1)[-1] if before.split() else ""
         w = word.lower().strip("([\"'*").rstrip(".")

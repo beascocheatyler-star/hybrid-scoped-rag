@@ -246,7 +246,7 @@ def facts(passages: Sequence[Chunk], focus: str = "") -> List[Tuple[int, str]]:
 
 def _key_term(sentence: str, difficulty: str, rng: random.Random) -> Optional[str]:
     nums = _NUM.findall(sentence)
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]{3,}", sentence) if w.lower() not in STOPWORDS]
+    words = [w for w in re.findall(r"[^\W\d_][\w'-]{3,}", sentence) if w.lower() not in STOPWORDS]
     if difficulty == "hard" and nums:
         return nums[0]
     if difficulty == "easy" and words:

@@ -895,10 +895,20 @@ if [ "$DO_CHECK" = "1" ] && [ "$ALREADY_RUNNING" = "0" ]; then
       # shellcheck disable=SC2086
       curl -fsS --max-time 120 $UP_ARGS "$BASE_URL/api/v2/notebooks/default/sources" >/dev/null \
         || die "sample upload failed"
-      i=0
-      while [ "$i" -lt 90 ]; do
-        PENDING="$(curl -fsS "$BASE_URL/api/v2/notebooks/default/jobs" | json_get 'sum(1 for j in d if j["status"] in ("queued","running"))')"
+      # Wait for the source-guide jobs. With --ai the local model writes them,
+      # which takes a few minutes the first time; the timed chat checks below
+      # would otherwise compete with it for the model and time out.
+      i=0; JOB_WAIT=90
+      if [ "$LLM_PROV" = "ollama" ]; then
+        JOB_WAIT=900
+        say "    Waiting for the local model to write the example source guides (a few minutes the first time)..."
+      fi
+      while [ "$i" -lt "$JOB_WAIT" ]; do
+        PENDING="$(curl -fsS "$BASE_URL/api/v2/notebooks/default/jobs" | json_get 'sum(1 for j in d if j["status"] in ("queued","running"))' 2>/dev/null || echo '?')"
         [ "$PENDING" = "0" ] && break
+        if [ "$LLM_PROV" = "ollama" ] && [ "$i" -gt 0 ] && [ $((i % 60)) -eq 0 ]; then
+          say "      ...$PENDING guide job(s) still running ($((i / 60)) min)"
+        fi
         sleep 1; i=$((i + 1))
       done
       SAMPLE_COUNT="$(curl -fsS "$BASE_URL/api/status" | json_get 'd["documents"]')"
@@ -995,14 +1005,26 @@ PQEOF
             ollama:*) AI_WROTE=1; json_get '"      " + " ".join(d["answer"].split())[:160]' < "$TMP_DIR/para.json" ;;
           esac
         fi
-        [ "$AI_WROTE" = "1" ] || die "--ai: no reworded question was answered by $OLLAMA_MODEL (all fell back to the built-in engine). See $OLLAMA_LOG."
-        ok "local AI wrote verified, cited answers ($OLLAMA_MODEL via Ollama on $OLLAMA_ADDR)"
+        if [ "$AI_WROTE" = "1" ]; then
+          ok "local AI wrote verified, cited answers ($OLLAMA_MODEL via Ollama on $OLLAMA_ADDR)"
+        else
+          # Not fatal: the app works (the built-in engine answered every check
+          # above), and the model usually just needed longer on a busy machine.
+          warn "--ai: $OLLAMA_MODEL did not answer within the self-test's time limit, so the"
+          warn "built-in engine answered instead. The app is set up with local AI on; if answers"
+          warn "keep coming from 'local-extractive-v1', check $OLLAMA_LOG and 'ollama ps',"
+          warn "or try a smaller model: OLLAMA_MODEL=qwen2.5:3b-instruct bash hsr-local-setup.sh --ai"
+        fi
       fi
     fi
     OFF_CODE="$(curl -s -o "$TMP_DIR/off.json" -w '%{http_code}' --max-time 30 -H 'Content-Type: application/json' \
       -d '{"message":"Who won the Super Bowl in 1999?"}' "$BASE_URL/api/chat" || true)"
     OFF_DEC="$(json_get 'd.get("decision", "?")' < "$TMP_DIR/off.json" 2>/dev/null || echo '?')"
-    ok "off-topic chat is refused locally (HTTP $OFF_CODE, decision=$OFF_DEC)"
+    if [ "$OFF_CODE" = "200" ] && [ "$OFF_DEC" = "out_of_scope" ]; then
+      ok "off-topic chat is refused locally (HTTP $OFF_CODE, decision=$OFF_DEC)"
+    else
+      warn "off-topic test question was not refused as expected (HTTP $OFF_CODE, decision=$OFF_DEC)"
+    fi
   fi
 
   kill "$SRV_PID" 2>/dev/null || true

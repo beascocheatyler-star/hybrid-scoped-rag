@@ -8,9 +8,13 @@ A retrieval-augmented chatbot with two properties most RAG demos skip:
 2. **Scoped retrieval.** Metadata filters are applied **before** scoring, so
    the assistant can only ever see the slice of the corpus you allow.
 
-It runs with **no API key, no network, and no model download**. Retrieval,
-scoping, and the out-of-scope gate are entirely local. A key is only needed for
-the final answer-writing step.
+It runs with **no API key, no network, and no model download** — including
+the answers. Retrieval, scoping, the out-of-scope gate *and* answer writing are
+entirely local: with no key set, a built-in extractive answer engine
+(`app/core/local_llm.py`, pure Python) quotes the best sentences from your
+sources with verified `[n]` citations, and declines when they don't hold the
+answer. An Anthropic key or an OpenAI-compatible server (Ollama, vLLM) is
+optional and only changes who writes the prose.
 
 ```bash
 git clone https://github.com/beascocheatyler-star/hybrid-scoped-rag.git
@@ -19,9 +23,60 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python scripts/demo_hybrid.py     # guided tour, no key required
-pytest                            # 583 tests, all offline
+pytest                            # 670+ tests, all offline
 python run.py                     # notebook UI at http://localhost:8000 (classic UI at /classic)
 ```
+
+### Run fully local on a Mac (one command)
+
+`hsr-local-setup.sh` (see the PR / release notes for the script) checks for
+Python 3.9+, clones the repo, creates a virtualenv, installs the pinned
+requirements, writes a `.env` with `LLM_PROVIDER=local` and
+`EMBEDDING_BACKEND=hashing`, runs a self-test that asks a real question and
+expects a cited answer, and leaves a `start-local.sh` launcher:
+
+```bash
+bash hsr-local-setup.sh          # then: ~/hybrid-scoped-rag/start-local.sh
+```
+
+Or by hand, from a clone:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+LLM_PROVIDER=local EMBEDDING_BACKEND=hashing python run.py
+```
+
+Nothing in that path contacts a server: no AI service, no model download, no
+telemetry. `GET /api/status` reports `"llm_provider": "local"` and the answer
+engine in use.
+
+### How the local answer engine works
+
+1. The scope gate decides first, exactly as with a hosted model: off-topic
+   questions are refused before any answer is written.
+2. The question is typed (definition, how many/much/long, when, who, where,
+   why, how-to, list, yes/no, compare).
+3. Every sentence of the retrieved passages is scored: idf-weighted coverage
+   of the question's words (with light stemming and a small hand-written
+   thesaurus), BM25, hashing-embedding cosine, the passage's retrieval rank,
+   its section heading, field labels ("Instructor: ..."), and a bonus for the
+   kind of fact the question wants (a figure, a date, a name, a place).
+4. MMR picks a few diverse, non-duplicate sentences; a sentence from another
+   document must match as well as the best one.
+5. The answer quotes them in reading order with `[n]` markers, and the same
+   citation verifier used for hosted models checks every one.
+6. If no sentence covers enough of the question, or the gate was unsure and
+   the best sentence lacks a key word, it says so instead of guessing.
+
+Measured on the bundled eval (`python -m eval.run --offline`): all 80 lexical
+retrieval questions get a cited answer that cites the gold passage (79/80
+state the gold fact); 6 of 30 paraphrased questions and 0 of 15 non-English
+questions do. 100% of shown citations are supported, none of the 82 off-topic
+gate questions gets an answer (the gate alone lets 17% through as borderline;
+the engine declines them), and 9.8% of the answerable gate questions are
+declined. It quotes rather than
+paraphrases, cannot translate, and cannot combine facts across sentences.
 
 ---
 
@@ -158,6 +213,14 @@ raising the floor must never make the bot answer *more* questions.
 
 ## Honest limitations
 
+- **The local answer engine quotes; it does not write.** Answers are the
+  source's own sentences, so they can read choppy, cannot combine two facts
+  into one sentence, and cannot answer in a language the sources aren't in.
+  Paraphrased questions that share few words with the source are declined
+  more often than a hosted model would (lexical questions: 80/80 answered;
+  paraphrases: 8/30; non-English questions: 0/15). Audio/video overviews, OCR and transcription
+  need models and are not part of the local engine.
+
 - **The default embedder is not semantic.** `HashingEmbedder` scores character
   n-gram overlap. It buys robustness to spelling and morphology
   (`enrolment`/`enrollment`, `syllabus`/`syllabi`) which BM25 cannot do at all,
@@ -281,9 +344,10 @@ All optional; every value has a working default.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Only needed to generate answers |
+| `LLM_PROVIDER` | `auto` | `auto` (Anthropic if a key is set, OpenAI-compatible if `OPENAI_BASE_URL` is set, else `local`), `local` (built-in engine, no AI service), `anthropic`, `openai` (Ollama, vLLM), or `none` (answers off, chat returns 503) |
+| `ANTHROPIC_API_KEY` | — | Optional: a hosted model writes the answers |
 | `MODEL` | `claude-opus-5-5` | Generation model (per-task: `MODEL_CHAT`, `MODEL_REWRITE`, `MODEL_STUDIO`, `MODEL_JUDGE`) |
-| `LLM_PROVIDER` | `anthropic` | or `openai` for any OpenAI-compatible server (Ollama, vLLM); set `OPENAI_BASE_URL` |
+| `OPENAI_BASE_URL` | — | For `LLM_PROVIDER=openai` |
 | `MAX_UPLOAD_MB` / `MAX_SOURCE_WORDS` | `200` / `500000` | Per-source limits |
 | `SOURCE_GUIDES` | `true` | Summary, topics and questions per source |
 | `EMBEDDING_DIMENSIONS` | `1024` | Hashing embedder width |
@@ -291,7 +355,7 @@ All optional; every value has a working default.
 | `LEXICAL_WEIGHT` | `1.0` | Set `0` to disable BM25 |
 | `DENSE_WEIGHT` | `1.0` | Set `0` to disable vectors |
 | `RELEVANCE_FLOOR` | `0.42` | Below this, refuse (or a measured row in `calibrations`) |
-| `EMBEDDING_BACKEND` | `auto` | sentence-transformers if installed, else hashing |
+| `EMBEDDING_BACKEND` | `hashing` | `hashing` never downloads anything; `auto` uses sentence-transformers if installed (downloads a model on first use) |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | e.g. `intfloat/multilingual-e5-small` for multilingual |
 | `QUERY_REWRITE` | `heuristic` | Follow-up condensation: `heuristic`, `llm` or `off` |
 | `MULTI_QUERY` / `RERANKER` | `false` / `off` | Context-only improvements; never change the gate |

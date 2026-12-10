@@ -623,6 +623,17 @@ class HybridIndex:
 
             fused = self._fuse(lexical[:depth], dense[:depth])
             top = fused[:top_k]
+            # Lexical anchor: the best BM25 chunk always makes the cut. RRF
+            # can rank it below top_k when the dense list disagrees, and then
+            # the scope gate (which reads lexical evidence) never saw the
+            # strongest keyword match and the answer lacked it.
+            if top and lexical and lexical[0][0] > 0:
+                anchor = lexical[0][1]
+                if all(e.chunk is not anchor for e in top):
+                    for e in fused[top_k:]:
+                        if e.chunk is anchor:
+                            top = top[:-1] + [e]
+                            break
 
             coverage = self._coverage(set(query_terms), candidates)
 

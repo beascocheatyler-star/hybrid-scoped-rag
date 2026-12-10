@@ -337,3 +337,39 @@ def test_doc_ids_are_listed_in_insertion_order(embedder):
     add(index, "c1", "first", doc_id="d1")
     add(index, "c2", "second", doc_id="d2")
     assert index.doc_ids() == ["d1", "d2"]
+
+
+# ------------------------------------------------------------ lexical anchor
+
+class _DisagreeingEmbedder:
+    """Dense retriever that ranks the keyword-heavy chunk last."""
+
+    name = "disagree"
+    dimensions = 2
+    vector_version = 1
+
+    def embed(self, text):
+        return [1.0, 0.0] if ("filler" in text or text.strip() == "zebra stripes") else [0.0, 1.0]
+
+    def embed_batch(self, texts):
+        return [self.embed(t) for t in texts]
+
+    def embed_query(self, text):
+        return self.embed(text)
+
+
+def test_best_lexical_chunk_always_survives_fusion():
+    from app.core.guard import classify
+
+    idx = make_index(_DisagreeingEmbedder())
+    add(idx, "kw", "Zebra stripes: zebra stripes confuse biting flies.", position=0)
+    for i in range(10):
+        add(idx, "f{}".format(i), "filler text number {} with many other words and one zebra "
+            "mention among a long list of unrelated filler words here".format(i), position=i + 1)
+    hits = idx.search("zebra stripes", top_k=3)
+    assert len(hits) == 3
+    assert "kw" in [h.chunk.chunk_id for h in hits]
+    # ...so the gate reads the strongest keyword evidence.
+    best = max(h.normalized for h in hits)
+    assert best == max(h.normalized for h in idx.search("zebra stripes", top_k=11))
+    assert classify("zebra stripes", hits, relevance_floor=0.42, corpus_empty=False).allows_llm

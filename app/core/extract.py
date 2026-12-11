@@ -66,10 +66,25 @@ def _extract_pdf_doc(data: bytes) -> "Extracted":
             "install the OCR extras (pytesseract, pdf2image, Tesseract, Poppler) "
             "or upload a text-based version."
         )
+    from app.core.pdfclean import clean_pages
+    cleaned, headings, printed = clean_pages(pages)
+    by_page: Dict[int, List[Tuple[int, int, str]]] = {}
+    for n, off, level, title in headings:
+        by_page.setdefault(n, []).append((off, level, title))
     b = _Builder()
-    for n, t in pages:
+    for n, t in cleaned:
+        body = t.strip()
+        if not body:
+            continue
+        lead = len(t) - len(t.lstrip())
         b.mark_page(n)
-        b.add(t.strip())
+        base = b.len + (2 if b.parts else 0)
+        b.add(body)
+        for off, level, title in by_page.get(n, []):
+            pos = min(max(off - lead, 0), len(body))
+            b.doc.headings.append((base + pos, level, title))
+    b.doc.headings.sort(key=lambda h: h[0])
+    b.doc.printed_pages = dict(printed)
     return b.build()
 
 
@@ -160,6 +175,8 @@ class Extracted:
     segments: List[Segment] = field(default_factory=list)
     headings: List[Tuple[int, int, str]] = field(default_factory=list)  # (offset, level, title)
     title: str = ""
+    # PDF page number -> printed page number read from running headers/footers.
+    printed_pages: Dict[int, int] = field(default_factory=dict)
 
     @staticmethod
     def _last_le(marks, pos):

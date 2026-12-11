@@ -185,7 +185,15 @@ FACT_PROPS = [
     (r"\bceo\b", "P169", "CEO"),
     (r"\bwhen was .* (?:founded|created|established)\b|\bfounded\b", "P571", "founded"),
     (r"\bhighest point\b|\btallest mountain\b", "P610", "highest point"),
+    (r"\bhow (?:tall|high) is (?:mount|mt\.?|the mountain)\b|\belevation\b", "P2044", "elevation"),
+    (r"\bhow (?:tall|high)\b|\bheight\b", "P2048", "height"),
+    (r"\bhow (?:big|large) is\b|\barea\b", "P2046", "area"),
+    (r"\bhow long is\b|\blength\b", "P2043", "length"),
 ]
+
+# Wikidata unit items -> short labels.
+UNITS = {"Q11573": "m", "Q828224": "km", "Q712226": "km\u00b2", "Q25343": "m\u00b2", "Q174728": "cm",
+         "Q3710": "ft", "Q253276": "mi", "Q232291": "sq mi", "Q81292": "acres", "Q35852": "ha"}
 
 
 def key_terms(question: str) -> List[str]:
@@ -200,6 +208,9 @@ def _entity(question: str, prop_rx: str) -> str:
         or re.search(r"\bwho\s+(?:wrote|is the author of|founded)\s+(.+)$", q, re.I)
     if m:
         return re.sub(r"(?i)^(the|a|an)\s+", "", m.group(1)).strip(" ?.!,'\"")
+    m = re.search(r"\bhow\s+(?:tall|high|big|large|long)\s+is\s+(?:the\s+)?(.+)$", q, re.I)
+    if m:
+        return m.group(1).strip(" ?.!,'\"")
     m = re.search(r"(?:\bof|\bin|\bfor)\s+(?:the\s+)?(.+)$", q, re.I)
     if m:
         ent = m.group(1)
@@ -235,7 +246,9 @@ def _wd_value(claim) -> Optional[object]:
     if t == "wikibase-entityid":
         return ("item", v.get("id"))
     if t == "quantity":
-        return ("quantity", v.get("amount", "").lstrip("+"))
+        unit = str(v.get("unit", "")).rsplit("/", 1)[-1]
+        amount = v.get("amount", "").lstrip("+")
+        return ("quantity", amount + ((" " + UNITS[unit]) if unit in UNITS else ""))
     if t == "time":
         return ("time", v.get("time", ""))
     if t == "monolingualtext":
@@ -335,10 +348,18 @@ def wikidata_fact(question: str, fetch: Fetch) -> Optional[Fact]:
                                    "https://en.wikipedia.org/wiki/" + urllib.parse.quote(t2.replace(" ", "_")), ""))
         answer = name
     elif kind == "quantity":
+        num, _, unit = v.partition(" ")
         try:
-            answer = "{:,}".format(int(float(v)))
+            f = float(num)
+            answer = "{:,}".format(int(f)) if f.is_integer() else "{:,.2f}".format(f).rstrip("0").rstrip(".")
         except ValueError:
-            answer = v
+            answer = num
+        answer = (answer + " " + unit).strip()
+        if unit == "m":
+            try:
+                answer += " ({:,} ft)".format(int(round(float(num) * 3.28084)))
+            except ValueError:
+                pass
     elif kind == "time":
         answer = _fmt_time(v)
     else:
@@ -350,6 +371,12 @@ def wikidata_fact(question: str, fetch: Fetch) -> Optional[Fact]:
         sentence = "{} died on **{}**.".format(ename, answer)
     elif label == "founded":
         sentence = "{} was founded in **{}**.".format(ename, answer)
+    elif label in ("elevation", "height"):
+        sentence = "{} is **{}** {}.".format(ename, answer, "high" if label == "elevation" else "tall")
+    elif label == "area":
+        sentence = "{} covers about **{}**.".format(ename, answer)
+    elif label == "length":
+        sentence = "{} is about **{}** long.".format(ename, answer)
     elif label == "population":
         sentence = "The population of {} is about **{}** (latest figure on Wikidata).".format(ename, answer)
     return Fact(answer, sentence, links)

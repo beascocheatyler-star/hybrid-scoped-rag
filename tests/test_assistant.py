@@ -277,3 +277,18 @@ def test_no_files_yet_still_chats_and_answers(tmp_path, monkeypatch):
         assert "**Paris**" in m["content"]
     main.services.close()
     set_llm_override(None)
+
+
+def test_height_factoid_with_units():
+    def fetch(url):
+        if "wbsearchentities" in url:
+            return json.dumps({"search": [{"id": "Q513", "label": "Mount Everest"}]})
+        if "wbgetclaims" in url and "P2044" in url:
+            return json.dumps({"claims": {"P2044": [{"rank": "normal", "mainsnak": {"datavalue": {
+                "type": "quantity", "value": {"amount": "+8848.86", "unit": "http://www.wikidata.org/entity/Q11573"}}}}]}})
+        if "wbgetentities" in url:
+            return json.dumps({"entities": {"Q513": {"sitelinks": {"enwiki": {"title": "Mount Everest"}}}}})
+        return None
+    fact = websearch.lookup("how tall is mount everest", fetch=fetch)
+    assert fact.sentence == "Mount Everest is **8,848.86 m (29,032 ft)** high."
+    assert any(l.url == "https://en.wikipedia.org/wiki/Mount_Everest" for l in fact.links)

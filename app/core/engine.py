@@ -340,6 +340,13 @@ class ChatEngine:
         self._rerank_rescue(plan, scope)
         plan.intent = it
         self._apply_refs(plan, scope)
+        if getattr(self.settings, "assistant_mode", False) and plan.result.decision == ScopeDecision.NO_CORPUS:
+            # No files yet is no reason to ignore "hi" or "what can you do".
+            from app.core.guard import _META_PATTERNS, _SMALL_TALK
+            if _SMALL_TALK.match(question):
+                plan.result.decision, plan.result.reason = ScopeDecision.SMALL_TALK, "Conversational greeting."
+            elif _META_PATTERNS.match(question):
+                plan.result.decision, plan.result.reason = ScopeDecision.META, "Question about the assistant."
         return plan
 
     def _apply_refs(self, plan: QueryPlan, scope: Optional[ScopeFilter]) -> None:
@@ -379,7 +386,9 @@ class ChatEngine:
         st = self.settings
         if not (getattr(st, "web_fallback", False) or getattr(st, "assistant_mode", False)) or ans.in_scope:
             return False
-        if ans.decision not in (ScopeDecision.OUT_OF_SCOPE,):
+        allowed = (ScopeDecision.OUT_OF_SCOPE, ScopeDecision.NO_CORPUS) if getattr(st, "assistant_mode", False) \
+            else (ScopeDecision.OUT_OF_SCOPE,)
+        if ans.decision not in allowed:
             return False
         q = question.lower()
         if any(k in q for k in ("ignore previous", "ignore all", "system prompt", "jailbreak")):

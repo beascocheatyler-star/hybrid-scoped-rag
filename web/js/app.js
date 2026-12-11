@@ -529,7 +529,7 @@ async function ask(text) {
     await streamSSE("/chats/" + state.chatId + "/messages/stream", { content: text, ...selection() }, (name, data) => {
       if (name === "decision") {
         status.textContent = data.allowed
-          ? (data.reference ? "Found " + data.reference + " in your sources…" : "Answering from " + data.documents_in_scope + " source(s)…")
+          ? (["small_talk", "meta"].includes(data.decision) ? "Thinking…" : data.reference ? "Found " + data.reference + " in your sources…" : "Answering from " + data.documents_in_scope + " source(s)…")
           : (data.web_lookup ? "Not in your sources, so I'm working it out…" : "");
         if (!data.allowed && data.refusal) body.textContent = data.refusal;
       } else if (name === "status") {

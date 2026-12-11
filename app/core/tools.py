@@ -22,6 +22,7 @@ from app.core import sandbox
 from app.core import websearch
 
 MAX_STEPS = 4
+FENCE = chr(96) * 3  # the chat's markdown renders backtick fences as code blocks
 STEP_STATUS = {"run_python": "Running code…", "web_search": "Searching the web…",
                "calculator": "Calculating…", "search_my_files": "Searching your files…"}
 
@@ -212,8 +213,8 @@ def render(final: str, steps: List[Step]) -> str:
     parts = [final]
     for s in steps:
         if s.run is not None:
-            parts += ["", "**Code I ran:**", "", "~~~python", s.run.code.strip(), "~~~", "",
-                      "**Output:**", "", "~~~text", s.run.summary()[:3000], "~~~"]
+            parts += ["", "**Code I ran:**", "", FENCE + "python", s.run.code.strip(), FENCE, "",
+                      "**Output:**", "", FENCE + "text", s.run.summary()[:3000].replace(FENCE, "~~~"), FENCE]
             if s.run.files:
                 parts.append("Files it made: " + ", ".join(s.run.files[:10]))
         elif s.tool != "run_python":

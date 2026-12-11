@@ -264,3 +264,16 @@ def test_small_talk_template_when_ai_is_off(make_client):
     c = make_client()
     m = ask(c, new_chat(c), "hi")
     assert m["decision"] == "small_talk" and m["content"]
+
+
+def test_no_files_yet_still_chats_and_answers(tmp_path, monkeypatch):
+    main = _app(tmp_path, monkeypatch, None)
+    with TestClient(main.app) as c:
+        c.nb = c.post("/api/v2/notebooks", json={"title": "Empty"}).json()["id"]
+        chat = new_chat(c)
+        hi = ask(c, chat, "hi")
+        assert hi["decision"] == "small_talk" and "don't have any documents" not in hi["content"]
+        m = ask(c, chat, "what's the capital of France")
+        assert "**Paris**" in m["content"]
+    main.services.close()
+    set_llm_override(None)

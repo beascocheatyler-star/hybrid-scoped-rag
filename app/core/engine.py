@@ -410,7 +410,7 @@ class ChatEngine:
                             for h in hits)
 
     def _maybe_web(self, question: str, ans: "Answer", web_fetch=None,
-                   history: Optional[List[Dict[str, str]]] = None) -> "Answer":
+                   history: Optional[List[Dict[str, str]]] = None, emit=None) -> "Answer":
         """Sources came up empty. ASSISTANT_MODE=on: answer like a general
         assistant (local AI, tools, web facts). WEB_FALLBACK=on alone: a
         labelled web answer. Otherwise, or if nothing is found, the friendly decline."""
@@ -435,7 +435,8 @@ class ChatEngine:
             try:
                 out = _assistant.respond(query if _assistant.classify(question) != "task" else question,
                                          llm=self._assistant_llm(), settings=self.settings, history=history,
-                                         web_fetch=fetch, search_files=self._search_files_text, keep_dir=keep)
+                                         web_fetch=fetch, search_files=self._search_files_text, keep_dir=keep,
+                                         emit=emit)
             except Exception as exc:
                 logger.warning("assistant mode failed: %s", exc)
                 out = None
@@ -462,6 +463,66 @@ class ChatEngine:
         return Answer(text=_websearch.render_fact(fact, lead), in_scope=False, decision=ScopeDecision.WEB,
                       reason="Not found in your sources; answered from a web search. " + (ans.reason or ""),
                       model="web search", **base)
+
+    def _general_stream(self, question: str, ans: "Answer", history, plain_tokens: bool):
+        """Stream events for a message the sources did not cover: ("reset"),
+        ("status", text) per step, ("token", text). Returns the final Answer.
+        Assistant mode runs in a worker thread so model tokens and tool steps
+        reach the browser as they happen."""
+        if not (getattr(self.settings, "assistant_mode", False) and self._web_eligible(question, ans)):
+            out = self._maybe_web(question, ans, history=history)
+            if plain_tokens or out is not ans:
+                for tok in word_tokens(out.text):
+                    yield "token", {"text": tok}
+            return out
+        import queue
+        import threading
+        q: "queue.Queue" = queue.Queue()
+        box: Dict[str, object] = {}
+
+        def work():
+            try:
+                box["ans"] = self._maybe_web(question, ans, history=history,
+                                             emit=lambda kind, data: q.put((kind, data)))
+            except Exception as exc:  # surfaced below
+                box["err"] = exc
+            finally:
+                q.put(None)
+
+        threading.Thread(target=work, name="assistant-answer", daemon=True).start()
+        yield "reset", {}
+        streamed = False
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            kind, data = item
+            if kind == "token":
+                streamed = True
+                yield "token", {"text": data}
+            else:
+                yield "status", {"text": data}
+        if "err" in box:
+            raise box["err"]  # type: ignore[misc]
+        out = box["ans"]  # type: ignore[assignment]
+        if streamed:
+            # The model text has been shown; add the label/links that follow it.
+            body = out.text
+            label_at = body.rfind("\n\n_")
+            if label_at > 0:
+                yield "token", {"text": body[label_at + 2:]}
+        else:
+            for tok in word_tokens(out.text):
+                yield "token", {"text": tok}
+        return out
+
+    def _refusal_answer(self, result, persona: Persona, matched: int) -> "Answer":
+        return Answer(
+            text=refusal_message(result, assistant_name=persona.name, topic=persona.topic,
+                                 document_names=[d.name for d in self.store.list_documents()]),
+            in_scope=False, decision=result.decision, best_score=result.best_score,
+            reason=result.reason, dense_score=result.dense_score,
+            scope_description=result.scope_description, documents_in_scope=matched)
 
     def _rerank_rescue(self, plan: QueryPlan, scope: Optional[ScopeFilter]) -> None:
         """One-way, like dense rescue: a refused question whose best candidate
@@ -668,6 +729,23 @@ class ChatEngine:
         are dropped. If the server is down, times out, or leaves nothing
         verifiable, the built-in extractive engine answers instead.
         """
+        if scope.decision in (ScopeDecision.SMALL_TALK, ScopeDecision.META) and \
+                getattr(self.settings, "assistant_mode", False):
+            parts: List[str] = []
+            try:
+                msgs = [m for m in (history or [])[-6:] if m.get("role") in ("user", "assistant")]
+                for delta in llm.stream(_assistant.chat_system(persona.name), msgs + [
+                        {"role": "user", "content": question}], max_tokens=300):
+                    parts.append(delta)
+                    yield delta
+            except Exception as exc:
+                logger.info("local AI small talk failed: %s", exc)
+            text = "".join(parts).strip()
+            if text:
+                return Answer(text=text, in_scope=True, decision=scope.decision, best_score=scope.best_score,
+                              reason=scope.reason, model=getattr(llm, "model", "") or getattr(llm, "name", ""),
+                              documents_in_scope=matched, scope_description=scope.scope_description,
+                              usage={"input_tokens": 0, "output_tokens": 0})
         if scope.decision in (ScopeDecision.SMALL_TALK, ScopeDecision.META) or not scope.hits:
             ans = self._local_answer(LocalLLM(), question, persona, scope, matched, retrieval_query,
                                      writer=getattr(llm, "model", ""))
@@ -856,7 +934,11 @@ class ChatEngine:
             "reference": plan.intent.label() if plan.ref_hits else "",
         }
         if not result.allows_llm:
-            ans = self.answer(question, persona, history=history, scope=scope)
+            if getattr(self.settings, "assistant_mode", False):
+                ans = yield from self._general_stream(question, self._refusal_answer(result, persona, matched),
+                                                      history, plain_tokens=False)
+            else:
+                ans = self.answer(question, persona, history=history, scope=scope)
             yield "done", {"answer_obj": ans}
             return
         if plan.followup:
@@ -873,10 +955,9 @@ class ChatEngine:
             yield "error", {"detail": str(exc)}
             return
         if isinstance(llm, LocalLLM):
-            ans = self._maybe_web(question, self._local_answer(llm, question, persona, result, matched,
-                                                               plan.retrieval_query), history=history)
-            for tok in word_tokens(ans.text):
-                yield "token", {"text": tok}
+            ans = yield from self._general_stream(
+                question, self._local_answer(llm, question, persona, result, matched, plan.retrieval_query),
+                history, plain_tokens=True)
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
             yield "citations", {"citations": ans.verified_citations, "sentences": ans.sentences,
                                 "mode": ans.citation_mode, "hallucinated": ans.hallucinated_citations}
@@ -892,7 +973,7 @@ class ChatEngine:
                     ans = stop.value
                     break
                 yield "token", {"text": piece}
-            ans = self._maybe_web(question, ans, history=history)
+            ans = yield from self._general_stream(question, ans, history, plain_tokens=False)
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
             yield "citations", {"citations": ans.verified_citations, "sentences": ans.sentences,
                                 "mode": ans.citation_mode, "hallucinated": ans.hallucinated_citations}

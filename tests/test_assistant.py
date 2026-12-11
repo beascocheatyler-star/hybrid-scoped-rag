@@ -205,3 +205,62 @@ def test_status_reports_ai_chip_fields(make_client):
     s = c.get("/api/status").json()
     assert s["ai_on"] is False and s["ai_model"] == ""
     assert s["assistant_mode"] is True and s["web_fallback"] is True
+
+
+class StreamingModel(FakeModel):
+    """Also streams, like OllamaLLM.stream: yields text pieces."""
+
+    def stream(self, system, messages, max_tokens=0):
+        self.prompts.append((system, messages, "stream"))
+        text = self.replies.pop(0) if self.replies else "ok"
+        for i in range(0, len(text), 4):
+            yield text[i:i + 4]
+
+
+def _stream(c, chat, content):
+    from tests.test_m4_chat import sse_events
+    r = c.post("/api/v2/chats/{}/messages/stream".format(chat), json={"content": content})
+    assert r.status_code == 200, r.text
+    return sse_events(r.text)
+
+
+def test_general_answers_stream_word_by_word(make_client):
+    model = StreamingModel(["Paris! It has been the capital of France for centuries."])
+    c = make_client(model)
+    ev = _stream(c, new_chat(c), "what's the capital of France")
+    names = [e for e, _ in ev]
+    toks = [d["text"] for e, d in ev if e == "token"]
+    statuses = [d["text"] for e, d in ev if e == "status"]
+    assert "reset" in names and "Looking it up…" in statuses and "Writing…" in statuses
+    assert len(toks) > 5 and "".join(toks).startswith("Paris! It has")
+    assert "General answer from the local AI" in "".join(toks)
+    done = [d for e, d in ev if e == "done"][0]["message"]
+    assert done["content"].startswith("Paris!") and "https://en.wikipedia.org/wiki/Paris" in done["content"]
+    assert "".join(toks).strip() == done["content"].strip()
+
+
+def test_agent_steps_show_as_status(make_client):
+    model = StreamingModel(['{"tool": "run_python", "args": {"code": "print(2**10)"}}',
+                            '{"final": "2 to the 10th is 1024."}'])
+    c = make_client(model)
+    ev = _stream(c, new_chat(c), "write python code that computes 2 to the 10th and run it")
+    statuses = [d["text"] for e, d in ev if e == "status"]
+    assert "Running code…" in statuses, statuses
+    done = [d for e, d in ev if e == "done"][0]["message"]
+    assert "1024" in done["content"] and "Code I ran" in done["content"]
+
+
+def test_small_talk_goes_to_the_model_when_ai_is_on(make_client):
+    model = StreamingModel(["Hey! I'm doing great. Want to dig into your notes or ask me anything?"])
+    c = make_client(model)
+    ev = _stream(c, new_chat(c), "hi")
+    done = [d for e, d in ev if e == "done"][0]["message"]
+    assert done["content"].startswith("Hey! I'm doing great") and done["decision"] == "small_talk"
+    assert any("Studio" in m["content"] or "Studio" in s for s, msgs, _ in model.prompts for m in msgs) or \
+        "Studio" in model.prompts[0][0]
+
+
+def test_small_talk_template_when_ai_is_off(make_client):
+    c = make_client()
+    m = ask(c, new_chat(c), "hi")
+    assert m["decision"] == "small_talk" and m["content"]

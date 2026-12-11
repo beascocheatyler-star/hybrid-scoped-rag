@@ -22,6 +22,8 @@ from app.core import sandbox
 from app.core import websearch
 
 MAX_STEPS = 4
+STEP_STATUS = {"run_python": "Running code…", "web_search": "Searching the web…",
+               "calculator": "Calculating…", "search_my_files": "Searching your files…"}
 
 # --------------------------------------------------------------------------
 # calculator: arithmetic only, via the AST (no eval)
@@ -172,7 +174,7 @@ def _parse(text: str) -> Dict[str, Any]:
 
 
 def run_agent(llm, question: str, box: Toolbox, history: Optional[List[Dict[str, str]]] = None,
-              max_steps: int = MAX_STEPS) -> AgentResult:
+              max_steps: int = MAX_STEPS, on_step=None) -> AgentResult:
     system = AGENT_SYSTEM.format(tools="\n".join("- " + s for s in box.specs()))
     msgs: List[Dict[str, str]] = [m for m in (history or [])[-6:] if m.get("role") in ("user", "assistant")]
     msgs.append({"role": "user", "content": question})
@@ -182,6 +184,8 @@ def run_agent(llm, question: str, box: Toolbox, history: Optional[List[Dict[str,
         res = llm.complete(system, msgs, 900, fmt="json") if _takes_fmt(llm) else llm.complete(system, msgs, 900)
         obj = _parse(res.text)
         if "tool" in obj and len(steps) < max_steps:
+            if on_step is not None:
+                on_step(str(obj.get("tool")))
             step = box.call(str(obj.get("tool")), obj.get("args") or {})
             steps.append(step)
             msgs.append({"role": "assistant", "content": json.dumps({"tool": step.tool, "args": step.args})})

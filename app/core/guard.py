@@ -156,6 +156,8 @@ class ScopeDecision:
     EMPTY_SCOPE = "empty_scope"
     # Not in the sources; answered from a web search, clearly labelled.
     WEB = "web"
+    # Not about the sources; answered by the assistant (local AI, tools, web).
+    GENERAL = "general"
 
 
 @dataclass

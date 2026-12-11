@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -21,6 +22,7 @@ from app.core.local_llm import (
 )
 from app.core import intent as _intent
 from app.core import websearch as _websearch
+from app.core import assistant as _assistant
 from app.core.query import QueryPlan, get_reranker, llm_rewriter, plan_query, select_context
 from app.core.guard import (
     ScopeDecision,
@@ -279,7 +281,7 @@ class ChatEngine:
 
         # Layer 1: deterministic refusal, no LLM call, no cost.
         if not result.allows_llm:
-            return self._maybe_web(question, Answer(
+            return self._maybe_web(question, history=history, ans=Answer(
                 text=refusal_message(
                     result,
                     assistant_name=persona.name,
@@ -306,7 +308,7 @@ class ChatEngine:
                                 matched, retrieval_query=plan.retrieval_query)
         answer.retrieval_query = plan.retrieval_query
         answer.rewrite = plan.rewrite
-        return self._maybe_web(question, answer)
+        return self._maybe_web(question, answer, history=history)
 
     def _model_question(self, question: str, plan: QueryPlan) -> str:
         """For 'help me with problem 6.5', tell a local model what to do."""
@@ -374,40 +376,92 @@ class ChatEngine:
     # --- web fallback -----------------------------------------------------
 
     def _web_eligible(self, question: str, ans: "Answer") -> bool:
-        if not getattr(self.settings, "web_fallback", False) or ans.in_scope:
+        st = self.settings
+        if not (getattr(st, "web_fallback", False) or getattr(st, "assistant_mode", False)) or ans.in_scope:
             return False
         if ans.decision not in (ScopeDecision.OUT_OF_SCOPE,):
             return False
         q = question.lower()
         if any(k in q for k in ("ignore previous", "ignore all", "system prompt", "jailbreak")):
             return False
-        return len(_intent.strip_wrapper(question).split()) >= 2
+        return len(_intent.strip_wrapper(question).split()) >= 2 or bool(_assistant.classify(question) == "task")
 
-    def _maybe_web(self, question: str, ans: "Answer", web_fetch=None) -> "Answer":
-        """Sources came up empty: look it up online (WEB_FALLBACK=on), clearly
-        labelled. If the web has nothing either, keep the friendly decline."""
+    def _assistant_llm(self):
+        """The local AI model if it is configured and answering, else None."""
+        llm = self._client if getattr(self._client, "is_local_model", False) else None
+        if llm is None:
+            try:
+                llm = get_llm(self.settings, "chat")
+            except Exception:
+                llm = None
+        if llm is None or not getattr(llm, "is_local_model", False):
+            return None
+        avail = getattr(llm, "available", None)
+        try:
+            if avail is not None and not avail():
+                return None
+        except Exception:
+            return None
+        return llm
+
+    def _search_files_text(self, query: str) -> str:
+        hits = self.store.index.search(query, top_k=3)
+        return "\n\n".join("[{}] {}".format(h.chunk.doc_name, " ".join(h.chunk.text.split())[:700])
+                            for h in hits)
+
+    def _maybe_web(self, question: str, ans: "Answer", web_fetch=None,
+                   history: Optional[List[Dict[str, str]]] = None) -> "Answer":
+        """Sources came up empty. ASSISTANT_MODE=on: answer like a general
+        assistant (local AI, tools, web facts). WEB_FALLBACK=on alone: a
+        labelled web answer. Otherwise, or if nothing is found, the friendly decline."""
         if not self._web_eligible(question, ans):
             return ans
+        fetch = web_fetch or getattr(self, "web_fetch", None)
         query = _intent.strip_wrapper(question) or question
+        base = dict(best_score=ans.best_score, dense_score=ans.dense_score,
+                    documents_in_scope=ans.documents_in_scope, scope_description=ans.scope_description,
+                    usage={"input_tokens": 0, "output_tokens": 0}, retrieval=ans.retrieval)
+        if getattr(self.settings, "assistant_mode", False):
+            if _assistant.is_harmful(question):
+                return Answer(text="I can't help with that one. If something's going on, I'm happy to talk "
+                              "it through or help you find someone who can.", in_scope=False,
+                              decision=ScopeDecision.OUT_OF_SCOPE, reason="Harmful request refused.",
+                              model="assistant", **base)
+            keep = ""
+            try:
+                keep = str(Path(getattr(self.settings, "data_dir", "data")) / "workspace")
+            except Exception:
+                keep = ""
+            try:
+                out = _assistant.respond(query if _assistant.classify(question) != "task" else question,
+                                         llm=self._assistant_llm(), settings=self.settings, history=history,
+                                         web_fetch=fetch, search_files=self._search_files_text, keep_dir=keep)
+            except Exception as exc:
+                logger.warning("assistant mode failed: %s", exc)
+                out = None
+            if out is not None:
+                text, model = out
+                decision = ScopeDecision.WEB if model == "web search" else ScopeDecision.GENERAL
+                return Answer(text=text, in_scope=False, decision=decision,
+                              reason="Not about your sources; answered in assistant mode. " + (ans.reason or ""),
+                              model=model, **base)
+            return ans
         try:
-            results = _websearch.search(query, fetch=web_fetch or getattr(self, "web_fetch", None),
-                                        searxng_url=getattr(self.settings, "searxng_url", ""))
+            fact = _websearch.lookup(query, fetch=fetch, searxng_url=getattr(self.settings, "searxng_url", ""))
         except Exception as exc:
             logger.info("web fallback failed: %s", exc)
-            results = []
-        if not results:
-            ans.text = ans.text.rstrip() + ("\n\n(I also tried a quick web search, but couldn't reach "
-                                            "anything useful just now.)")
+            fact = None
+        if fact is None:
+            ans.text = ans.text.rstrip() + ("\n\n(I also tried a quick web search, but couldn't find "
+                                            "anything that really answers it.)")
             return ans
         docs = [d.name for d in self.store.list_documents()]
-        return Answer(
-            text=_websearch.compose(results, docs), in_scope=False, decision=ScopeDecision.WEB,
-            best_score=ans.best_score, reason="Not found in your sources; answered from a web search. "
-            + (ans.reason or ""), model="web search", dense_score=ans.dense_score,
-            documents_in_scope=ans.documents_in_scope, scope_description=ans.scope_description,
-            usage={"input_tokens": 0, "output_tokens": 0},
-            verified_citations=[{"web": True, "title": r.title, "url": r.url} for r in results[:3]],
-            retrieval=ans.retrieval)
+        book = _websearch.clean_title(docs[0]) if len(docs) == 1 else ""
+        lead = ("That one isn't in *{}*, but here's what I found online.".format(book) if book
+                else "That one isn't in your sources, but here's what I found online.")
+        return Answer(text=_websearch.render_fact(fact, lead), in_scope=False, decision=ScopeDecision.WEB,
+                      reason="Not found in your sources; answered from a web search. " + (ans.reason or ""),
+                      model="web search", **base)
 
     def _rerank_rescue(self, plan: QueryPlan, scope: Optional[ScopeFilter]) -> None:
         """One-way, like dense rescue: a refused question whose best candidate
@@ -795,10 +849,10 @@ class ChatEngine:
             "rescued_by_expansion": result.rescued_by_expansion,
             "rescued_by_reranker": result.rescued_by_rerank,
             "documents_in_scope": matched, "scope_description": result.scope_description,
-            "refusal": None if result.allows_llm or self.settings.web_fallback else refusal_message(
+            "refusal": None if result.allows_llm or (self.settings.web_fallback or getattr(self.settings, 'assistant_mode', False)) else refusal_message(
                 result, assistant_name=persona.name, topic=persona.topic,
                 document_names=[d.name for d in self.store.list_documents()]),
-            "web_lookup": bool(not result.allows_llm and self.settings.web_fallback),
+            "web_lookup": bool(not result.allows_llm and (self.settings.web_fallback or getattr(self.settings, 'assistant_mode', False))),
             "reference": plan.intent.label() if plan.ref_hits else "",
         }
         if not result.allows_llm:
@@ -820,7 +874,7 @@ class ChatEngine:
             return
         if isinstance(llm, LocalLLM):
             ans = self._maybe_web(question, self._local_answer(llm, question, persona, result, matched,
-                                                               plan.retrieval_query))
+                                                               plan.retrieval_query), history=history)
             for tok in word_tokens(ans.text):
                 yield "token", {"text": tok}
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
@@ -838,7 +892,7 @@ class ChatEngine:
                     ans = stop.value
                     break
                 yield "token", {"text": piece}
-            ans = self._maybe_web(question, ans)
+            ans = self._maybe_web(question, ans, history=history)
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
             yield "citations", {"citations": ans.verified_citations, "sentences": ans.sentences,
                                 "mode": ans.citation_mode, "hallucinated": ans.hallucinated_citations}

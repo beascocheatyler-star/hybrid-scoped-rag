@@ -375,6 +375,7 @@ class _HTMLText(HTMLParser):
         self.heading_level = 0
         self.title = ""
         self._in_title = False
+        self._svg = 0
 
     def _flush(self):
         t = re.sub(r"\s+", " ", "".join(self.buf)).strip()
@@ -387,10 +388,14 @@ class _HTMLText(HTMLParser):
             self.b.add(t)
 
     def handle_starttag(self, tag, attrs):
+        if tag == "svg":
+            self._svg += 1
         if tag in self.SKIP:
             self.skip += 1
         elif tag == "title":
-            self._in_title = True
+            # Only the page's own <title>: icons carry <svg><title> too, which
+            # glued "Wikipedia" + "Wikimedia Foundation" into one name.
+            self._in_title = not self._svg and not self.title.strip()
         elif re.fullmatch(r"h[1-6]", tag):
             self._flush()
             self.heading_level = int(tag[1])
@@ -398,6 +403,8 @@ class _HTMLText(HTMLParser):
             self._flush()
 
     def handle_endtag(self, tag):
+        if tag == "svg":
+            self._svg = max(0, self._svg - 1)
         if tag in self.SKIP:
             self.skip = max(0, self.skip - 1)
         elif tag == "title":

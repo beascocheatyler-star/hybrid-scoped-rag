@@ -173,6 +173,14 @@ class Settings:
     # reply "From the web, not your sources". Off unless WEB_FALLBACK=on; the
     # setup script turns it on. Only the cleaned question is sent.
     web_fallback: bool = field(default_factory=lambda: _env_bool("WEB_FALLBACK", False))
+    # Assistant mode: messages that are not about the sources get a general
+    # answer (local AI model with tools when LLM_PROVIDER=ollama, else web
+    # facts) instead of a refusal. Off in code; the setup script turns it on.
+    assistant_mode: bool = field(default_factory=lambda: _env_bool("ASSISTANT_MODE", False))
+    # Tools for the local AI agent: calculator, web_search, search_my_files, run_python.
+    agent_tools: bool = field(default_factory=lambda: _env_bool("AGENT_TOOLS", True))
+    sandbox_network: bool = field(default_factory=lambda: _env_bool("SANDBOX_NETWORK", False))
+    run_timeout: float = field(default_factory=lambda: _env_float("RUN_TIMEOUT", 10.0))
     searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", "").strip())
 
     # Citation support floor (M4); see scripts/measure_support.py.

@@ -399,7 +399,7 @@ function messageNode(m) {
 function fillAnswer(body, m) {
   const r = m.retrieval || {};
   body.innerHTML = renderAnswer(m.content, m.citations || [], r.sentences || []);
-  const refused = m.decision && !["in_scope", "borderline", "small_talk", "meta", "web"].includes(m.decision);
+  const refused = m.decision && !["in_scope", "borderline", "small_talk", "meta", "web", "general"].includes(m.decision);
   body.classList.toggle("refused", !!refused);
   state.citeIndex.set(body, m.citations || []);
 }
@@ -528,7 +528,7 @@ async function ask(text) {
       if (name === "decision") {
         status.textContent = data.allowed
           ? (data.reference ? "Found " + data.reference + " in your sources…" : "Answering from " + data.documents_in_scope + " source(s)…")
-          : (data.web_lookup ? "Not in your sources, so I'm checking the web…" : "");
+          : (data.web_lookup ? "Not in your sources, so I'm working it out…" : "");
         if (!data.allowed && data.refusal) body.textContent = data.refusal;
       } else if (name === "rewrite") {
         status.textContent = "Follow-up understood as: " + data.query;

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from app.core.guard import EXPANSION_RESCUE_FLOOR, ScopeDecision, ScopeResult, classify
 from app.core.llm import UNTRUSTED_DATA_RULE
@@ -81,6 +81,8 @@ class QueryPlan:
     rewrite: str = "none"          # none | heuristic | llm
     previous_question: Optional[str] = None
     notes: List[str] = field(default_factory=list)
+    intent: Any = None             # app.core.intent.Intent
+    ref_hits: List[SearchHit] = field(default_factory=list)
 
 
 def is_followup_shape(question: str) -> bool:

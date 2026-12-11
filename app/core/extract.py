@@ -72,14 +72,26 @@ def _extract_pdf_doc(data: bytes) -> "Extracted":
     for n, off, level, title in headings:
         by_page.setdefault(n, []).append((off, level, title))
     b = _Builder()
+    prev = ""
     for n, t in cleaned:
         body = t.strip()
         if not body:
             continue
         lead = len(t) - len(t.lstrip())
-        b.mark_page(n)
-        base = b.len + (2 if b.parts else 0)
-        b.add(body)
+        if prev and not re.search(r"[.!?:]$", prev) and re.match(r"[a-z(]", body):
+            # A sentence that runs on to the next page: one space, not a
+            # paragraph break, so it stays one sentence in one chunk.
+            b.parts.append(" ")
+            b.len += 1
+            b.doc.pages.append((b.len, n))
+            base = b.len
+            b.parts.append(body)
+            b.len += len(body)
+        else:
+            b.mark_page(n)
+            base = b.len + (2 if b.parts else 0)
+            b.add(body)
+        prev = body
         for off, level, title in by_page.get(n, []):
             pos = min(max(off - lead, 0), len(body))
             b.doc.headings.append((base + pos, level, title))

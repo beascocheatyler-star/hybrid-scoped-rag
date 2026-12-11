@@ -159,7 +159,7 @@ def test_no_passages_or_no_overlap_declines_without_guessing():
     for r in (ask("When is the final exam?"),
               ask("What is the capital of France?", SYL, SHIP)):
         assert r.declined
-        assert "[" not in r.text and "won't guess" in r.text
+        assert "[" not in r.text and "couldn't find" in r.text
 
 
 def test_unsure_gate_needs_stronger_evidence_and_says_so():

@@ -166,6 +166,7 @@ def clean_pages(pages: List[Tuple[int, str]]):
     out_pages: List[Tuple[int, str]] = []
     headings: List[Tuple[int, int, int, str]] = []
     in_ex = False
+    chapter: Optional[int] = None
     for n, lines in cleaned:
         marked: List[str] = []
         for ln in lines:
@@ -173,11 +174,17 @@ def clean_pages(pages: List[Tuple[int, str]]):
             if h is not None:
                 level, title = h
                 low = title.lower()
-                in_ex = low in ("exercises", "problems") or low.endswith("problems") \
-                    or low.endswith("exercises")
+                sm = re.match(r"(\d{1,2})\.", title)
+                if sm:
+                    chapter = int(sm.group(1))
+                elif low.startswith("chapter "):
+                    chapter = int(title.split()[1])
+                elif _EXERCISES.match(title) and chapter is not None:
+                    title = "{} (Chapter {})".format(title, chapter)
+                in_ex = bool(_EXERCISES.match(low.split(" (chapter")[0]))
                 if marked and marked[-1] != "":
                     marked.append("")
-                marked.append("\x00H{}\x00{}".format(level, title))
+                marked.append("\x00H{}\x00{}\x00{}".format(level, title, ln.strip()))
                 marked.append("")
                 continue
             em = _EXERCISE_ITEM.match(ln) if in_ex else None
@@ -191,10 +198,10 @@ def clean_pages(pages: List[Tuple[int, str]]):
         final_lines: List[str] = []
         pos = 0
         for line in text.split("\n"):
-            m = re.match(r"\x00H(\d)\x00(.*)$", line)
+            m = re.match(r"\x00H(\d)\x00([^\x00]*)\x00(.*)$", line)
             if m:
                 headings.append((n, pos, int(m.group(1)), m.group(2)))
-                line = m.group(2)
+                line = m.group(3)
             m = re.match(r"\x00E(\d+)\x00(.*)$", line)
             if m:
                 headings.append((n, pos, 3, "Exercise {}".format(m.group(1))))

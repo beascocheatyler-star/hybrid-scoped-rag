@@ -399,7 +399,7 @@ function messageNode(m) {
 function fillAnswer(body, m) {
   const r = m.retrieval || {};
   body.innerHTML = renderAnswer(m.content, m.citations || [], r.sentences || []);
-  const refused = m.decision && !["in_scope", "borderline", "small_talk", "meta"].includes(m.decision);
+  const refused = m.decision && !["in_scope", "borderline", "small_talk", "meta", "web"].includes(m.decision);
   body.classList.toggle("refused", !!refused);
   state.citeIndex.set(body, m.citations || []);
 }

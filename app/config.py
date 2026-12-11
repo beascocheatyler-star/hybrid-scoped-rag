@@ -168,6 +168,13 @@ class Settings:
     long_context_token_budget: int = field(
         default_factory=lambda: _env_int("LONG_CONTEXT_TOKEN_BUDGET", 0))
 
+    # When the sources do not cover a question, look it up on the web (keyless:
+    # Wikipedia, DuckDuckGo Instant Answers, or SEARXNG_URL) and label the
+    # reply "From the web, not your sources". Off unless WEB_FALLBACK=on; the
+    # setup script turns it on. Only the cleaned question is sent.
+    web_fallback: bool = field(default_factory=lambda: _env_bool("WEB_FALLBACK", False))
+    searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", "").strip())
+
     # Citation support floor (M4); see scripts/measure_support.py.
     support_floor: float = field(default_factory=lambda: _env_float("SUPPORT_FLOOR", 0.50))
     # Local-model answers (app/core/grounding.py): a sentence whose wording does

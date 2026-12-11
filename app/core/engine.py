@@ -13,11 +13,14 @@ from app.core.llm import AnthropicLLM, LLMRefusalError, get_llm
 from app.core.local_llm import (
     LOCAL_MODEL_NAME,
     LocalLLM,
+    cite,
     Passage,
     meta_reply,
     small_talk_reply,
     word_tokens,
 )
+from app.core import intent as _intent
+from app.core import websearch as _websearch
 from app.core.query import QueryPlan, get_reranker, llm_rewriter, plan_query, select_context
 from app.core.guard import (
     ScopeDecision,
@@ -276,7 +279,7 @@ class ChatEngine:
 
         # Layer 1: deterministic refusal, no LLM call, no cost.
         if not result.allows_llm:
-            return Answer(
+            return self._maybe_web(question, Answer(
                 text=refusal_message(
                     result,
                     assistant_name=persona.name,
@@ -290,19 +293,30 @@ class ChatEngine:
                 dense_score=result.dense_score,
                 scope_description=result.scope_description,
                 documents_in_scope=matched,
-            )
+            ))
 
         # Layer 2: grounded generation. Context selection (multi-query,
         # reranking, long-context) happens only now, after the gate.
         if result.decision in (ScopeDecision.IN_SCOPE, ScopeDecision.BORDERLINE):
             ctx = select_context(plan, self.store, self.settings, scope,
                                  get_llm(self.settings, "rewrite") if self.settings.multi_query else None)
-            result.hits = ctx
-        answer = self._generate(question, persona, result, history or [], matched,
-                                retrieval_query=plan.retrieval_query)
+            result.hits = self._with_refs(plan, ctx)
+        result.ref_plan = plan
+        answer = self._generate(self._model_question(question, plan), persona, result, history or [],
+                                matched, retrieval_query=plan.retrieval_query)
         answer.retrieval_query = plan.retrieval_query
         answer.rewrite = plan.rewrite
-        return answer
+        return self._maybe_web(question, answer)
+
+    def _model_question(self, question: str, plan: QueryPlan) -> str:
+        """For 'help me with problem 6.5', tell a local model what to do."""
+        it = plan.intent
+        if not plan.ref_hits or it is None:
+            return question
+        what = _intent.heading_of(plan.ref_hits, it) or it.label()
+        return ("Explain {} from the passages step by step, in plain, friendly words for a student. "
+                "If it is an exercise, restate it and show how to approach it using the passages. "
+                "Student's message: {}".format(what, question))
 
     def plan(self, question: str, history: List[Dict[str, str]],
              scope: Optional[ScopeFilter]) -> QueryPlan:
@@ -311,8 +325,10 @@ class ChatEngine:
         if self.settings.query_rewrite == "llm":
             llm = get_llm(self.settings, "rewrite")
             rewriter = llm_rewriter(llm) if llm is not None else None
+        it = _intent.parse(question)
+        asked = it.text if (it.text != question and len(it.text.split()) >= 2) else question
         plan = plan_query(
-            question, history, self.store,
+            asked, history, self.store,
             relevance_floor=self.settings.relevance_floor,
             dense_rescue_floor=self.settings.dense_rescue_floor,
             expansion_rescue_floor=self.settings.expansion_rescue_floor,
@@ -320,7 +336,78 @@ class ChatEngine:
             scope=scope, top_k=self.settings.top_k,
             rewrite_mode=self.settings.query_rewrite, rewriter=rewriter)
         self._rerank_rescue(plan, scope)
+        plan.intent = it
+        self._apply_refs(plan, scope)
         return plan
+
+    def _apply_refs(self, plan: QueryPlan, scope: Optional[ScopeFilter]) -> None:
+        """'problem 6.5', 'section 4.2', 'page 402': put that part of the book
+        first and let the question through, even when its words ('help',
+        'problem', '402') are not words the book uses there."""
+        it, r = plan.intent, plan.result
+        if it is None or not it.has_ref or not plan.matched:
+            return
+        if r.decision in (ScopeDecision.NO_CORPUS, ScopeDecision.EMPTY_SCOPE):
+            return
+        try:
+            refs = _intent.find_ref_hits(self.store, it, scope, limit=self.settings.top_k)
+        except Exception as exc:  # a lookup problem must never fail an answer
+            logger.warning("reference lookup failed: %s", exc)
+            return
+        if not refs:
+            return
+        plan.ref_hits = refs
+        merged = self._with_refs(plan, r.hits or plan.hits)
+        r.decision = ScopeDecision.IN_SCOPE
+        r.hits = merged
+        plan.hits = merged
+        r.reason = "Found {} in your sources. {}".format(it.label() or "the reference", r.reason).strip()
+
+    def _with_refs(self, plan: QueryPlan, hits: List[SearchHit]) -> List[SearchHit]:
+        if not plan.ref_hits:
+            return hits
+        have = {h.chunk.chunk_id for h in plan.ref_hits}
+        rest = [h for h in hits if h.chunk.chunk_id not in have]
+        room = max(0, self.settings.top_k - len(plan.ref_hits))
+        return list(plan.ref_hits) + rest[:room]
+
+    # --- web fallback -----------------------------------------------------
+
+    def _web_eligible(self, question: str, ans: "Answer") -> bool:
+        if not getattr(self.settings, "web_fallback", False) or ans.in_scope:
+            return False
+        if ans.decision not in (ScopeDecision.OUT_OF_SCOPE,):
+            return False
+        q = question.lower()
+        if any(k in q for k in ("ignore previous", "ignore all", "system prompt", "jailbreak")):
+            return False
+        return len(_intent.strip_wrapper(question).split()) >= 2
+
+    def _maybe_web(self, question: str, ans: "Answer", web_fetch=None) -> "Answer":
+        """Sources came up empty: look it up online (WEB_FALLBACK=on), clearly
+        labelled. If the web has nothing either, keep the friendly decline."""
+        if not self._web_eligible(question, ans):
+            return ans
+        query = _intent.strip_wrapper(question) or question
+        try:
+            results = _websearch.search(query, fetch=web_fetch or getattr(self, "web_fetch", None),
+                                        searxng_url=getattr(self.settings, "searxng_url", ""))
+        except Exception as exc:
+            logger.info("web fallback failed: %s", exc)
+            results = []
+        if not results:
+            ans.text = ans.text.rstrip() + ("\n\n(I also tried a quick web search, but couldn't reach "
+                                            "anything useful just now.)")
+            return ans
+        docs = [d.name for d in self.store.list_documents()]
+        return Answer(
+            text=_websearch.compose(results, docs), in_scope=False, decision=ScopeDecision.WEB,
+            best_score=ans.best_score, reason="Not found in your sources; answered from a web search. "
+            + (ans.reason or ""), model="web search", dense_score=ans.dense_score,
+            documents_in_scope=ans.documents_in_scope, scope_description=ans.scope_description,
+            usage={"input_tokens": 0, "output_tokens": 0},
+            verified_citations=[{"web": True, "title": r.title, "url": r.url} for r in results[:3]],
+            retrieval=ans.retrieval)
 
     def _rerank_rescue(self, plan: QueryPlan, scope: Optional[ScopeFilter]) -> None:
         """One-way, like dense rescue: a refused question whose best candidate
@@ -435,6 +522,9 @@ class ChatEngine:
                 in_scope=True, decision=scope.decision, best_score=scope.best_score,
                 reason=scope.reason, model=LOCAL_MODEL_NAME, documents_in_scope=matched,
                 scope_description=scope.scope_description, usage={"input_tokens": 0, "output_tokens": 0})
+        rp = getattr(scope, "ref_plan", None)
+        if rp is not None and rp.ref_hits:
+            return self._explain_ref(rp, scope, matched)
         llm.embedder = self.store.embedder
         model_of = getattr(self.store.index, "semantic_model", None)
         llm.meaning = model_of() if model_of is not None else None
@@ -636,6 +726,51 @@ class ChatEngine:
             raise self._translate_error(exc, self.settings.model)
         return self._finish(res.text, scope, matched, res.usage or None, res.model)
 
+    def _explain_ref(self, plan: QueryPlan, scope: ScopeResult, matched: int) -> "Answer":
+        """Built-in engine, 'help me with section/problem X': a warm, step-by-step
+        walk through the book's own sentences, each one cited."""
+        it = plan.intent
+        hits = scope.hits
+        n_ref = len(plan.ref_hits)
+        heading = _intent.heading_of(plan.ref_hits, it)
+        pages = _intent.page_label(self.store, plan.ref_hits, it.pages)
+        where = " ({})".format(pages) if pages else ""
+        lines: List[str] = []
+        # "problem 6.5 Limiting Probabilities": the title names the section, so
+        # the section wins over exercise 5 of chapter 6.
+        named = heading and it.sections and any(
+            w.lower() in heading.lower() for w in it.title.split() if len(w) > 3)
+        exercise = None if named else _intent.exercise_text(plan.ref_hits, it)
+        if exercise is not None:
+            k, text = exercise
+            lines.append("Here's {}{}:".format(heading or it.label(), where))
+            lines.append("")
+            lines.append("> {} [{}]".format(text, k))
+            lines.append("")
+            steps = _intent.explain_steps(hits[n_ref:] or hits, max_steps=5)
+            steps = [(i + n_ref if hits[n_ref:] else i, s) for i, s in steps]
+            if steps:
+                lines.append("I can't work the math out on my own without the AI model turned on, "
+                             "but here are the ideas from the book you'll need, in order:")
+        else:
+            label = heading or it.label()
+            lines.append("Sure, let's go through {}{}. Here's the idea, step by step:".format(label, where))
+            steps = _intent.explain_steps(plan.ref_hits, max_steps=6,
+                                          heading=heading if it.sections else "")
+        if steps:
+            lines.append("")
+            for j, (k, s) in enumerate(steps, start=1):
+                lines.append("{}. {}".format(j, cite(s, k)))
+        elif exercise is None:
+            first = plan.ref_hits[0].chunk.text.strip().replace("\n", " ")
+            lines += ["", "This part is mostly formulas, so here it is straight from the book:", "",
+                      "> {} [1]".format(first[:500].rsplit(" ", 1)[0] + ("..." if len(first) > 500 else ""))]
+        lines += ["", "Want me to quiz you on this, or go through one of the exercises?"]
+        ans = self._finish("\n".join(lines), scope, matched, {"input_tokens": 0, "output_tokens": 0},
+                           LOCAL_MODEL_NAME)
+        ans.reason = "Matched {} in your sources. {}".format(it.label(), ans.reason).strip()
+        return ans
+
     def answer_stream(self, question: str, persona: Persona,
                       history: Optional[List[Dict[str, str]]] = None,
                       scope: Optional[ScopeFilter] = None) -> Iterator[Tuple[str, Dict]]:
@@ -660,9 +795,11 @@ class ChatEngine:
             "rescued_by_expansion": result.rescued_by_expansion,
             "rescued_by_reranker": result.rescued_by_rerank,
             "documents_in_scope": matched, "scope_description": result.scope_description,
-            "refusal": None if result.allows_llm else refusal_message(
+            "refusal": None if result.allows_llm or self.settings.web_fallback else refusal_message(
                 result, assistant_name=persona.name, topic=persona.topic,
                 document_names=[d.name for d in self.store.list_documents()]),
+            "web_lookup": bool(not result.allows_llm and self.settings.web_fallback),
+            "reference": plan.intent.label() if plan.ref_hits else "",
         }
         if not result.allows_llm:
             ans = self.answer(question, persona, history=history, scope=scope)
@@ -671,8 +808,10 @@ class ChatEngine:
         if plan.followup:
             yield "rewrite", {"query": plan.retrieval_query, "method": plan.rewrite}
         if result.decision in (ScopeDecision.IN_SCOPE, ScopeDecision.BORDERLINE):
-            result.hits = select_context(plan, self.store, self.settings, scope,
-                                         get_llm(self.settings, "rewrite") if self.settings.multi_query else None)
+            result.hits = self._with_refs(plan, select_context(
+                plan, self.store, self.settings, scope,
+                get_llm(self.settings, "rewrite") if self.settings.multi_query else None))
+        result.ref_plan = plan
         yield "retrieval", {"passages": [retrieval_debug(i, h) for i, h in enumerate(result.hits, 1)]}
         try:
             llm = self._llm()
@@ -680,7 +819,8 @@ class ChatEngine:
             yield "error", {"detail": str(exc)}
             return
         if isinstance(llm, LocalLLM):
-            ans = self._local_answer(llm, question, persona, result, matched, plan.retrieval_query)
+            ans = self._maybe_web(question, self._local_answer(llm, question, persona, result, matched,
+                                                               plan.retrieval_query))
             for tok in word_tokens(ans.text):
                 yield "token", {"text": tok}
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
@@ -689,8 +829,8 @@ class ChatEngine:
             yield "done", {"answer_obj": ans}
             return
         if getattr(llm, "is_local_model", False):
-            gen = self._model_answer(llm, question, persona, result, history, matched,
-                                     plan.retrieval_query)
+            gen = self._model_answer(llm, self._model_question(question, plan), persona, result,
+                                     history, matched, plan.retrieval_query)
             while True:
                 try:
                     piece = next(gen)
@@ -698,6 +838,7 @@ class ChatEngine:
                     ans = stop.value
                     break
                 yield "token", {"text": piece}
+            ans = self._maybe_web(question, ans)
             ans.retrieval_query, ans.rewrite = plan.retrieval_query, plan.rewrite
             yield "citations", {"citations": ans.verified_citations, "sentences": ans.sentences,
                                 "mode": ans.citation_mode, "hallucinated": ans.hallucinated_citations}

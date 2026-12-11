@@ -676,11 +676,21 @@ def _lead(qtype: str) -> str:
 
 
 def decline_text(doc_names: Sequence[str]) -> str:
-    base = "I couldn't find an answer to that in your sources, so I won't guess."
+    """Friendly, specific, never a dead end."""
     if doc_names:
-        names = ", ".join(doc_names[:3]) + (" and others" if len(doc_names) > 3 else "")
-        return base + " Try rephrasing, or ask about something {} covers.".format(names)
-    return base + " Try rephrasing your question."
+        names = ", ".join(_short_name(n) for n in doc_names[:2]) + (" and the rest" if len(doc_names) > 2 else "")
+        return ("Hmm, I couldn't find that in {}. Could you point me to it? A section, "
+                "problem or page number works great (like \"explain section 6.5\" or "
+                "\"help with problem 12 on page 402\"), or try a key term from the chapter.".format(names))
+    return ("Hmm, I couldn't find that in your sources. Try a section, problem or page "
+            "number, or a key term from the material.")
+
+
+def _short_name(name: str) -> str:
+    import re as _re
+    base = _re.sub(r"\.(pdf|docx?|txt|md|epub|pptx?)$", "", name, flags=_re.I)
+    base = _re.sub(r"\s*--\s*.*$", "", base).strip()
+    return base or name
 
 
 # Neural meaning path. With a neural sentence-embedding model loaded

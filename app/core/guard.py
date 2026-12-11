@@ -154,6 +154,8 @@ class ScopeDecision:
     # the scope the user selected, so the remedy is to widen the filter rather
     # than to ask something else.
     EMPTY_SCOPE = "empty_scope"
+    # Not in the sources; answered from a web search, clearly labelled.
+    WEB = "web"
 
 
 @dataclass

@@ -62,6 +62,24 @@ def _split_long_unit(unit: str, size: int) -> List[str]:
     return pieces
 
 
+def _clean_tail(prev: str, overlap: int) -> str:
+    """The last overlap characters of prev, moved forward to start at a
+    sentence (or at least a word) so a chunk never begins mid-word ("pendent
+    of all the other ..."). Returns "" when no clean start is left."""
+    if len(prev) <= overlap:
+        return prev.lstrip()
+    cut = len(prev) - overlap
+    if prev[cut - 1].isspace():
+        tail = prev[cut:]
+    else:
+        nxt = re.search(r"\s", prev[cut:])
+        tail = prev[cut + nxt.start():] if nxt else ""
+    m = re.search(r"(?<=[.!?])\s+(?=[A-Z0-9(])", tail)
+    if m and m.end() < len(tail) - 20:
+        tail = tail[m.end():]
+    return tail.strip()
+
+
 def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> List[str]:
     """Return ``text`` split into chunks of at most ``chunk_size`` characters."""
     if chunk_size <= 0:
@@ -107,7 +125,7 @@ def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> List[st
     # 3. Prepend the tail of the previous chunk to each subsequent chunk.
     overlapped = [chunks[0]]
     for i in range(1, len(chunks)):
-        tail = chunks[i - 1][-overlap:].lstrip()
+        tail = _clean_tail(chunks[i - 1], overlap)
         overlapped.append("{}\n\n{}".format(tail, chunks[i]) if tail else chunks[i])
     return overlapped
 

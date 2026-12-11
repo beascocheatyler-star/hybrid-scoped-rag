@@ -66,10 +66,37 @@ def _extract_pdf_doc(data: bytes) -> "Extracted":
             "install the OCR extras (pytesseract, pdf2image, Tesseract, Poppler) "
             "or upload a text-based version."
         )
+    from app.core.pdfclean import clean_pages
+    cleaned, headings, printed = clean_pages(pages)
+    by_page: Dict[int, List[Tuple[int, int, str]]] = {}
+    for n, off, level, title in headings:
+        by_page.setdefault(n, []).append((off, level, title))
     b = _Builder()
-    for n, t in pages:
-        b.mark_page(n)
-        b.add(t.strip())
+    prev = ""
+    for n, t in cleaned:
+        body = t.strip()
+        if not body:
+            continue
+        lead = len(t) - len(t.lstrip())
+        if prev and not re.search(r"[.!?:]$", prev) and re.match(r"[a-z(]", body):
+            # A sentence that runs on to the next page: one space, not a
+            # paragraph break, so it stays one sentence in one chunk.
+            b.parts.append(" ")
+            b.len += 1
+            b.doc.pages.append((b.len, n))
+            base = b.len
+            b.parts.append(body)
+            b.len += len(body)
+        else:
+            b.mark_page(n)
+            base = b.len + (2 if b.parts else 0)
+            b.add(body)
+        prev = body
+        for off, level, title in by_page.get(n, []):
+            pos = min(max(off - lead, 0), len(body))
+            b.doc.headings.append((base + pos, level, title))
+    b.doc.headings.sort(key=lambda h: h[0])
+    b.doc.printed_pages = dict(printed)
     return b.build()
 
 
@@ -160,6 +187,8 @@ class Extracted:
     segments: List[Segment] = field(default_factory=list)
     headings: List[Tuple[int, int, str]] = field(default_factory=list)  # (offset, level, title)
     title: str = ""
+    # PDF page number -> printed page number read from running headers/footers.
+    printed_pages: Dict[int, int] = field(default_factory=dict)
 
     @staticmethod
     def _last_le(marks, pos):
@@ -346,6 +375,7 @@ class _HTMLText(HTMLParser):
         self.heading_level = 0
         self.title = ""
         self._in_title = False
+        self._svg = 0
 
     def _flush(self):
         t = re.sub(r"\s+", " ", "".join(self.buf)).strip()
@@ -358,10 +388,14 @@ class _HTMLText(HTMLParser):
             self.b.add(t)
 
     def handle_starttag(self, tag, attrs):
+        if tag == "svg":
+            self._svg += 1
         if tag in self.SKIP:
             self.skip += 1
         elif tag == "title":
-            self._in_title = True
+            # Only the page's own <title>: icons carry <svg><title> too, which
+            # glued "Wikipedia" + "Wikimedia Foundation" into one name.
+            self._in_title = not self._svg and not self.title.strip()
         elif re.fullmatch(r"h[1-6]", tag):
             self._flush()
             self.heading_level = int(tag[1])
@@ -369,6 +403,8 @@ class _HTMLText(HTMLParser):
             self._flush()
 
     def handle_endtag(self, tag):
+        if tag == "svg":
+            self._svg = max(0, self._svg - 1)
         if tag in self.SKIP:
             self.skip = max(0, self.skip - 1)
         elif tag == "title":

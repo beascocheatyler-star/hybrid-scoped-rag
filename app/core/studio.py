@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, Field
 
+from app.core.textquality import is_clean_sentence
 from app.core.citations import best_quote, process as process_citations, split_sentences
 from app.core.guard import classify
 from app.core.llm import UNTRUSTED_DATA_RULE, LLMRefusalError, LLMUnavailableError
@@ -230,7 +231,9 @@ def facts(passages: Sequence[Chunk], focus: str = "") -> List[Tuple[int, str]]:
         for s in split_sentences(prose):
             s = re.sub(r"^[-*+]\s+|^\d+[.)]\s+", "", s).replace("**", "").strip()
             words = tokenize(s)
-            if not (6 <= len(s.split()) <= 45) or len(words) < 4:
+            # Only clean, complete, self-contained sentences: no PDF debris,
+            # formulas, running headers or dangling "This"/"Example 11.16."
+            if not is_clean_sentence(s) or len(words) < 4:
                 continue
             score = sum(1.0 / (1 + freq[w] ** 0.5) for w in set(words)) + 2.0 * len(ft & set(words))
             out.append((score, i, s))
@@ -591,6 +594,14 @@ def _prune(node: Dict, depth: int, budget: List[int]) -> Optional[Dict]:
     return node
 
 
+def _junk(text: str) -> bool:
+    """A model-written quiz question that copied PDF debris."""
+    from app.core.textquality import RUNNING_HEADER, math_ratio
+    t = text.strip()
+    return (not t or RUNNING_HEADER.search(t) is not None or math_ratio(t) > 0.06
+            or "\u25a0" in t or t[:1].islower())
+
+
 def finalize(atype: str, raw: Dict, passages: Sequence[Chunk], params: Dict, embedder=None,
              support_floor: float = 0.5) -> Tuple[BaseModel, int]:
     """Validate raw generator output. Returns (model, dropped_item_count)."""
@@ -677,7 +688,7 @@ def finalize(atype: str, raw: Dict, passages: Sequence[Chunk], params: Dict, emb
                     ok = bool(ans.strip())
             except (TypeError, ValueError):
                 ok = False
-            if not cites or qtype not in QUIZ_TYPES or not ok:
+            if not cites or qtype not in QUIZ_TYPES or not ok or _junk(str(it.get("question", ""))):
                 dropped += 1
                 continue
             items.append(QuizItem(id=it.get("id") or "q{}".format(len(items) + 1), type=qtype,

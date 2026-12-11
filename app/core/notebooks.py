@@ -436,6 +436,9 @@ class NotebookStore:
             sdir = self.source_dir(source_id)
             sdir.mkdir(parents=True, exist_ok=True)
             (sdir / "extracted.txt").write_text(doc.text, "utf-8")
+            if getattr(doc, "printed_pages", None):
+                (sdir / "pages.json").write_text(json.dumps(
+                    {str(k): v for k, v in doc.printed_pages.items()}), "utf-8")
             sig = self._embedding_signature
             now = utcnow()
             with self.db.tx() as c:

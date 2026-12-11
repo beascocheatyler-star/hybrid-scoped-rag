@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from app.core.guard import EXPANSION_RESCUE_FLOOR, ScopeDecision, ScopeResult, classify
 from app.core.llm import UNTRUSTED_DATA_RULE
@@ -81,6 +81,8 @@ class QueryPlan:
     rewrite: str = "none"          # none | heuristic | llm
     previous_question: Optional[str] = None
     notes: List[str] = field(default_factory=list)
+    intent: Any = None             # app.core.intent.Intent
+    ref_hits: List[SearchHit] = field(default_factory=list)
 
 
 def is_followup_shape(question: str) -> bool:
@@ -243,9 +245,16 @@ class CrossEncoderReranker:  # pragma: no cover - optional dependency
 
 _reranker = None
 
+# RERANKER values that select the local ONNX cross-encoder (app/core/rerank.py).
+ONNX_RERANKERS = {"onnx", "local", "cross-encoder-onnx"}
+
 
 def get_reranker(settings):
     global _reranker
+    if settings.reranker in ONNX_RERANKERS:
+        from app.core.rerank import load_reranker
+
+        return load_reranker()
     if settings.reranker != "cross-encoder":
         return None
     if _reranker is None:
@@ -290,7 +299,14 @@ def select_context(plan: QueryPlan, store, settings, scope: Optional[ScopeFilter
             logger.info("multi-query failed: %s", exc)
     rr = get_reranker(settings)
     if rr is not None:
-        pool = store.index.search(plan.retrieval_query, top_k=30, scope=scope)
-        hits = rr.rerank(plan.retrieval_query, pool)[:top_k]
-        plan.notes.append("reranked top 30")
+        n = max(top_k, int(getattr(settings, "rerank_pool", 30) or 30))
+        pool = store.index.search(plan.retrieval_query, top_k=n, scope=scope)
+        # The reranker reads the user's own words too: a rewritten follow-up
+        # keeps its context, an original question keeps its language.
+        q = plan.retrieval_query
+        try:
+            hits = rr.rerank(q, pool)[:top_k]
+            plan.notes.append("reranked top {}".format(n))
+        except Exception as exc:  # a broken model must never fail an answer
+            logger.warning("reranker failed: %s", exc)
     return hits

@@ -38,6 +38,12 @@ export const api = {
   patch: (p, b) => request("PATCH", p, b),
   del: (p) => request("DELETE", p),
   upload: (p, form) => request("POST", p, form, true),
+  // An absolute path outside /api/v2 (e.g. /api/status).
+  getRaw: async (url) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new ApiError(res.status, "HTTP " + res.status);
+    return res.json();
+  },
 };
 
 // POST and consume Server-Sent Events. onEvent(name, data) is called per

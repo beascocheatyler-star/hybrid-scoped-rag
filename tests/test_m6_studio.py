@@ -53,7 +53,7 @@ def make(c, atype, params=None, source_ids=None, expect="ready"):
     r = c.post("/api/v2/notebooks/{}/artifacts".format(c.nb),
                json={"type": atype, "params": params or {}, "source_ids": source_ids})
     assert r.status_code == 202, r.text
-    c.main.jobs.wait(r.json()["job_id"])
+    c.main.jobs.wait(r.json()["job_id"], timeout=180)
     a = c.get("/api/v2/artifacts/{}".format(r.json()["artifact"]["id"])).json()
     assert a["status"] == expect, a
     return a

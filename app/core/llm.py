@@ -1,5 +1,6 @@
-"""LLM abstraction: one protocol, an Anthropic default and an OpenAI-compatible
-adapter (Ollama, vLLM, LM Studio, OpenAI, ...).
+"""LLM abstraction: one protocol, an Anthropic default, an OpenAI-compatible
+adapter (vLLM, LM Studio, OpenAI, ...) and Ollama on this machine
+(``LLM_PROVIDER=ollama``, loopback only).
 
 Every caller goes through ``LLMClient``:
 
@@ -234,6 +235,179 @@ class OpenAICompatLLM:
         return parse_json(text), LLMResult(text, body.get("model", self.model), "stop", {})
 
 
+# --------------------------------------------------------------------------
+# Ollama on this machine (native API) - stdlib HTTP, loopback only
+# --------------------------------------------------------------------------
+
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b-instruct"
+_LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def ollama_base_url(host: str = "") -> str:
+    """``OLLAMA_HOST`` in either of Ollama's forms ("127.0.0.1:11434" or a URL)
+    as a URL. Raises ValueError for anything that is not this machine: the
+    local model path must never send passages over the network."""
+    import urllib.parse
+
+    raw = (host or DEFAULT_OLLAMA_HOST).strip()
+    if "://" not in raw:
+        raw = "http://" + raw
+    u = urllib.parse.urlsplit(raw)
+    name = (u.hostname or "").lower()
+    # "0.0.0.0" is how many people set OLLAMA_HOST so the *server* listens on
+    # every interface; as a target it means this machine, so talk to loopback.
+    if name in ("localhost", "0.0.0.0", ""):
+        name = "127.0.0.1"
+    if name not in _LOOPBACK and not name.startswith("127."):
+        raise ValueError("OLLAMA_HOST must be this machine (127.0.0.1/localhost), got {!r}; "
+                         "the local model path never sends documents over the network.".format(host))
+    if u.scheme not in ("http", "https"):
+        raise ValueError("OLLAMA_HOST must be an http(s) URL, got {!r}".format(host))
+    hostpart = "[{}]".format(name) if ":" in name else name  # IPv6 ::1 needs brackets
+    return "{}://{}:{}".format(u.scheme, hostpart, u.port or 11434)
+
+
+class OllamaLLM:
+    """A model served by Ollama on this machine (``LLM_PROVIDER=ollama``).
+
+    Native ``/api/chat`` rather than the OpenAI-compatible endpoint, because
+    only the native one takes ``num_ctx`` (the default 2-4k context would cut
+    the retrieved passages) and a seed. Temperature 0 and a fixed seed make
+    answers repeatable. Every failure (server down, model missing, timeout,
+    bad output) raises LLMUnavailableError so callers fall back to the
+    built-in engine.
+    """
+
+    provider = "ollama"
+    is_local_model = True
+
+    def __init__(self, model: str = DEFAULT_OLLAMA_MODEL, host: str = "",
+                 timeout: float = 120.0, num_ctx: int = 8192, max_tokens: int = 700,
+                 keep_alive: str = "30m"):
+        self.model = model or DEFAULT_OLLAMA_MODEL
+        self.base_url = ollama_base_url(host)
+        self.timeout = float(timeout)
+        self.num_ctx = int(num_ctx)
+        self.max_tokens = int(max_tokens)
+        self.keep_alive = keep_alive
+
+    @property
+    def name(self) -> str:
+        return "ollama:" + self.model
+
+    def _payload(self, system, messages, max_tokens, stream, fmt=None):
+        p = {"model": self.model, "stream": stream, "keep_alive": self.keep_alive,
+             "messages": [{"role": "system", "content": system}] + list(messages),
+             "options": {"temperature": 0, "seed": 42, "num_ctx": self.num_ctx,
+                         "num_predict": int(max_tokens or self.max_tokens)}}
+        if fmt is not None:
+            p["format"] = fmt
+        return p
+
+    def _open(self, path: str, payload: Optional[Dict], timeout: float):
+        data = None if payload is None else json.dumps(payload).encode()
+        req = urllib.request.Request(self.base_url + path, data=data,
+                                     method="GET" if payload is None else "POST",
+                                     headers={"Content-Type": "application/json"})
+        # No proxies: a localhost request must never be routed elsewhere.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            return opener.open(req, timeout=max(0.5, timeout))
+        except urllib.error.HTTPError as exc:
+            body = exc.read()[:300].decode("utf-8", "replace")
+            if exc.code == 404:
+                raise LLMUnavailableError("Ollama has no model {!r}; run `ollama pull {}`. ({})".format(
+                    self.model, self.model, body))
+            raise LLMUnavailableError("Ollama answered HTTP {}: {}".format(exc.code, body))
+        except (urllib.error.URLError, OSError) as exc:
+            raise LLMUnavailableError("Ollama is not reachable at {}: {}".format(self.base_url, exc))
+
+    def available(self, timeout: float = 1.0) -> bool:
+        """True if the server answers and has the model (cheap; no generation)."""
+        try:
+            with self._open("/api/tags", None, timeout) as r:
+                tags = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return False
+        names = {m.get("name", "") for m in tags.get("models", [])} | \
+                {m.get("model", "") for m in tags.get("models", [])}
+        want = self.model if ":" in self.model else self.model + ":latest"
+        return want in names or self.model in names
+
+    def complete(self, system: str, messages: List[Dict], max_tokens: int = 0,
+                 fmt=None) -> LLMResult:
+        import time
+
+        t0 = time.monotonic()
+        try:
+            with self._open("/api/chat", self._payload(system, messages, max_tokens, False, fmt),
+                            self.timeout) as r:
+                body = json.loads(r.read().decode("utf-8"))
+        except LLMUnavailableError:
+            raise
+        except (OSError, ValueError) as exc:  # socket timeout mid-read, broken JSON
+            raise LLMUnavailableError("Ollama did not finish in {:.0f}s: {}".format(
+                time.monotonic() - t0, exc))
+        if body.get("error"):
+            raise LLMUnavailableError("Ollama error: {}".format(body["error"]))
+        text = ((body.get("message") or {}).get("content") or "").strip()
+        return LLMResult(text, self.name, body.get("done_reason") or "stop",
+                         {"input_tokens": int(body.get("prompt_eval_count") or 0),
+                          "output_tokens": int(body.get("eval_count") or 0)})
+
+    def stream(self, system: str, messages: List[Dict], max_tokens: int = 0) -> _Stream:
+        """Text deltas as Ollama produces them. The whole answer must finish
+        within ``timeout`` seconds (a slow first token counts too); a stall
+        or overrun raises LLMUnavailableError from the iterator."""
+        import time
+
+        deadline = time.monotonic() + self.timeout
+
+        def gen():
+            parts: List[str] = []
+            usage: Dict[str, int] = {}
+            reason = "stop"
+            r = self._open("/api/chat", self._payload(system, messages, max_tokens, True),
+                           self.timeout)
+            try:
+                while True:
+                    if time.monotonic() > deadline:
+                        raise LLMUnavailableError("Ollama did not finish in {:.0f}s".format(self.timeout))
+                    try:
+                        raw = r.readline()
+                    except (OSError, ValueError) as exc:
+                        raise LLMUnavailableError("Ollama stream failed: {}".format(exc))
+                    if not raw:
+                        break
+                    try:
+                        ev = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("error"):
+                        raise LLMUnavailableError("Ollama error: {}".format(ev["error"]))
+                    delta = (ev.get("message") or {}).get("content") or ""
+                    if delta:
+                        parts.append(delta)
+                        yield delta
+                    if ev.get("done"):
+                        reason = ev.get("done_reason") or "stop"
+                        usage = {"input_tokens": int(ev.get("prompt_eval_count") or 0),
+                                 "output_tokens": int(ev.get("eval_count") or 0)}
+                        break
+            finally:
+                r.close()
+            return LLMResult("".join(parts).strip(), self.name, reason, usage)
+
+        return _Stream(gen())
+
+    def complete_json(self, system: str, messages: List[Dict], schema: Dict,
+                      max_tokens: int = 0) -> Tuple[Dict, LLMResult]:
+        res = self.complete(system + "\n\nRespond with a single JSON object matching this schema:\n"
+                            + json.dumps(schema), messages, max_tokens, fmt=schema or "json")
+        return parse_json(res.text), res
+
+
 def parse_json(text: str) -> Dict:
     """Parse a JSON object, tolerating code fences or prose around it."""
     t = text.strip()
@@ -285,6 +459,18 @@ def get_llm(settings, task: str = "chat"):
         from app.core.local_llm import LocalLLM
 
         return LocalLLM()
+    if provider == "ollama":
+        try:
+            return OllamaLLM(
+                model=getattr(settings, "ollama_model", "") or DEFAULT_OLLAMA_MODEL,
+                host=getattr(settings, "ollama_host", ""),
+                timeout=(getattr(settings, "ollama_timeout", 120.0) if task in ("chat", "rewrite", "judge")
+                         else getattr(settings, "ollama_studio_timeout", 600.0)),
+                num_ctx=getattr(settings, "ollama_num_ctx", 8192),
+                max_tokens=700 if task == "chat" else max(settings.max_tokens, 1024))
+        except ValueError as exc:
+            logger.error("%s", exc)
+            return None if task != "chat" else _local_chat()
     model = getattr(settings, "model_" + task, "") or settings.model
     if provider == "openai":
         if not settings.openai_base_url:
@@ -298,8 +484,14 @@ def get_llm(settings, task: str = "chat"):
                         refusal_fallback=settings.refusal_fallback)
 
 
+def _local_chat():
+    from app.core.local_llm import LocalLLM
+
+    return LocalLLM()
+
+
 def provider_name(settings) -> str:
-    """anthropic | openai | local | none, with ``auto`` resolved."""
+    """anthropic | openai | ollama | local | none, with ``auto`` resolved."""
     eff = getattr(settings, "effective_llm_provider", None)
     if isinstance(eff, str):
         return eff

@@ -60,9 +60,19 @@ class Settings:
     #   auto (default)  anthropic if ANTHROPIC_API_KEY is set, else openai if
     #                   OPENAI_BASE_URL is set, else the built-in local engine
     #   local           built-in extractive engine: no model, no download, no network
-    #   anthropic | openai (any OpenAI-compatible server: Ollama, vLLM, ...)
+    #   ollama          a model on this machine via Ollama (OLLAMA_MODEL), grounded
+    #                   and verified; falls back to the built-in engine
+    #   anthropic | openai (any OpenAI-compatible server: vLLM, LM Studio, ...)
     #   none            no answers at all (in-scope chat returns 503; retrieval only)
     llm_provider: str = field(default_factory=lambda: (os.getenv("LLM_PROVIDER", "auto") or "auto").strip().lower())
+    # LLM_PROVIDER=ollama: a model served by Ollama on this machine writes the
+    # answers from the retrieved passages; the built-in engine is the fallback
+    # (server down, timeout, nothing verifiable). Loopback addresses only.
+    ollama_host: str = field(default_factory=lambda: os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"))
+    ollama_model: str = field(default_factory=lambda: os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct"))
+    ollama_timeout: float = field(default_factory=lambda: _env_float("OLLAMA_TIMEOUT", 120.0))
+    ollama_studio_timeout: float = field(default_factory=lambda: _env_float("OLLAMA_STUDIO_TIMEOUT", 600.0))
+    ollama_num_ctx: int = field(default_factory=lambda: _env_int("OLLAMA_NUM_CTX", 8192))
     openai_base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", ""))
     openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     # Server-side refusal fallback on Anthropic (re-runs a declined request on
@@ -142,6 +152,14 @@ class Settings:
     query_rewrite: str = field(default_factory=lambda: os.getenv("QUERY_REWRITE", "heuristic").lower())
     multi_query: bool = field(default_factory=lambda: _env_bool("MULTI_QUERY", False))
     reranker: str = field(default_factory=lambda: os.getenv("RERANKER", "off").lower())
+    # With the ONNX reranker installed, a question the gate refused is promoted
+    # to borderline when the cross-encoder's best logit over the candidate
+    # pool reaches this (0 = the model's own P(relevant) = 0.5; not tuned on
+    # the eval data). Off-topic questions top out at -2.2 on eval/datasets.
+    # 99 disables.
+    rerank_rescue_floor: float = field(default_factory=lambda: _env_float("RERANK_RESCUE_FLOOR", 0.0))
+    # Candidates the reranker reorders before the best TOP_K are kept.
+    rerank_pool: int = field(default_factory=lambda: _env_int("RERANK_POOL", 20))
     reranker_model: str = field(
         default_factory=lambda: os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"))
     # Pass every in-scope chunk instead of top-k when they fit this many
@@ -150,8 +168,28 @@ class Settings:
     long_context_token_budget: int = field(
         default_factory=lambda: _env_int("LONG_CONTEXT_TOKEN_BUDGET", 0))
 
+    # When the sources do not cover a question, look it up on the web (keyless:
+    # Wikipedia, DuckDuckGo Instant Answers, or SEARXNG_URL) and label the
+    # reply "From the web, not your sources". Off unless WEB_FALLBACK=on; the
+    # setup script turns it on. Only the cleaned question is sent.
+    web_fallback: bool = field(default_factory=lambda: _env_bool("WEB_FALLBACK", False))
+    # Assistant mode: messages that are not about the sources get a general
+    # answer (local AI model with tools when LLM_PROVIDER=ollama, else web
+    # facts) instead of a refusal. Off in code; the setup script turns it on.
+    assistant_mode: bool = field(default_factory=lambda: _env_bool("ASSISTANT_MODE", False))
+    # Tools for the local AI agent: calculator, web_search, search_my_files, run_python.
+    agent_tools: bool = field(default_factory=lambda: _env_bool("AGENT_TOOLS", True))
+    sandbox_network: bool = field(default_factory=lambda: _env_bool("SANDBOX_NETWORK", False))
+    run_timeout: float = field(default_factory=lambda: _env_float("RUN_TIMEOUT", 10.0))
+    searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", "").strip())
+
     # Citation support floor (M4); see scripts/measure_support.py.
     support_floor: float = field(default_factory=lambda: _env_float("SUPPORT_FLOOR", 0.50))
+    # Local-model answers (app/core/grounding.py): a sentence whose wording does
+    # not reach SUPPORT_FLOOR is still kept when the neural meaning model puts
+    # it this close (cosine) to a sentence of the passage it cites. Set on the
+    # dev split only (docs/local-ai.md).
+    meaning_support: float = field(default_factory=lambda: _env_float("MEANING_SUPPORT", 0.70))
 
     # --- Storage ---
     data_dir: Path = field(
@@ -204,7 +242,7 @@ class Settings:
             if self.openai_base_url.strip():
                 return "openai"
             return "local"
-        return p if p in {"anthropic", "openai", "local", "none"} else "local"
+        return p if p in {"anthropic", "openai", "ollama", "local", "none"} else "local"
 
     @property
     def hybrid_enabled(self) -> bool:

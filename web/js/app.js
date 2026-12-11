@@ -384,6 +384,7 @@ async function loadMessages() {
   box.replaceChildren();
   chat.messages.forEach((m) => box.append(messageNode(m)));
   box.scrollTop = box.scrollHeight;
+  renderExamples();
 }
 
 function messageNode(m) {
@@ -508,6 +509,7 @@ function setBusy(busy) {
 $("stop").addEventListener("click", () => { if (state.abort) state.abort.abort(); });
 
 async function ask(text) {
+  if ($("examples")) $("examples").replaceChildren();
   text = (text || "").trim();
   if (!text || state.abort) return;
   if (nothingSelected(selection())) { updateScopeLine(); return; }
@@ -688,3 +690,71 @@ document.querySelectorAll(".tabs [role=tab]").forEach((t, i, all) => {
 });
 
 route();
+
+
+// ---------------------------------------------------------------------------
+// Assistant ease of use: AI chip, how-to panel, example prompts, drag & drop
+// ---------------------------------------------------------------------------
+
+const EXAMPLES = [
+  "Summarize my sources in 5 bullet points",
+  "Help me with problem 6.5",
+  "What's the capital of France?",
+  "Write Python that simulates 1000 coin flips and run it",
+  "Quiz me on this chapter",
+];
+
+async function loadAiChip() {
+  const chip = $("ai-chip");
+  if (!chip) return;
+  try {
+    const s = await api.getRaw("/api/status");
+    chip.classList.toggle("on", !!s.ai_on);
+    chip.textContent = s.ai_on ? "AI: on (" + (s.ai_model || "local model") + ")" : "AI: off — run setup with --ai";
+    chip.title = s.ai_on ? "A local AI model on this computer is answering." :
+      "Answers come from your files and the web. For full AI answers and code: bash scripts/hsr-local-setup.sh --ai";
+  } catch (_) { chip.textContent = "AI: unknown"; }
+}
+
+function renderExamples() {
+  const box = $("examples");
+  if (!box) return;
+  box.replaceChildren();
+  if ((state.messages || []).length) return;
+  EXAMPLES.forEach((t) => box.append(el("button", { type: "button", onclick: () => {
+    if (t.startsWith("Quiz me")) { $("input").value = t; $("input").focus(); return; }
+    box.replaceChildren(); ask(t);
+  } }, t)));
+}
+
+if ($("howto-btn")) {
+  $("howto-btn").addEventListener("click", () => {
+    const p = $("howto"), open = p.hidden;
+    p.hidden = !open;
+    $("howto-btn").setAttribute("aria-expanded", open ? "true" : "false");
+  });
+}
+
+(function dragAndDrop() {
+  const zone = $("panel-chat");
+  if (!zone) return;
+  let depth = 0;
+  zone.addEventListener("dragenter", (e) => { e.preventDefault(); depth++; zone.classList.add("dropping"); $("drop-hint").hidden = false; });
+  zone.addEventListener("dragover", (e) => e.preventDefault());
+  zone.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) { zone.classList.remove("dropping"); $("drop-hint").hidden = true; } });
+  zone.addEventListener("drop", async (e) => {
+    e.preventDefault(); depth = 0; zone.classList.remove("dropping"); $("drop-hint").hidden = true;
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (!files || !files.length || !state.nb) return;
+    const form = new FormData();
+    for (const f of files) form.append("files", f);
+    try {
+      const res = await api.upload("/notebooks/" + state.nb.id + "/sources", form);
+      res.queued.forEach((q) => state.selected.add(q.source_id));
+      toast(res.queued.length + " file(s) added. I'll read them in a moment.");
+      loadSources(false); loadJobs();
+    } catch (err) { fail(err); }
+  });
+})();
+
+loadAiChip();

@@ -198,3 +198,10 @@ def test_general_and_agent_with_local_ai(make_client):
     m = ask(c, chat, "write python code that prints the first 5 squares and run it")
     assert "[1, 4, 9, 16, 25]" in m["content"] and "Code I ran" in m["content"], m["content"]
     assert m["model"].startswith("agent:")
+
+
+def test_status_reports_ai_chip_fields(make_client):
+    c = make_client()
+    s = c.get("/api/status").json()
+    assert s["ai_on"] is False and s["ai_model"] == ""
+    assert s["assistant_mode"] is True and s["web_fallback"] is True

@@ -151,7 +151,11 @@ def status() -> StatusResponse:
             "running" if chat_llm.available(timeout=1.0) else "NOT reachable - built-in engine answers")
     else:
         engine = "{} via {}".format(settings.model, provider)
+    ai_on = bool(getattr(chat_llm, "is_local_model", False) and "NOT reachable" not in engine)
     return StatusResponse(
+        ai_on=ai_on, ai_model=getattr(chat_llm, "model", "") if ai_on else "",
+        assistant_mode=bool(getattr(settings, "assistant_mode", False)),
+        web_fallback=bool(getattr(settings, "web_fallback", False)),
         status="ok",
         llm_configured=chat_llm is not None,
         model=model,

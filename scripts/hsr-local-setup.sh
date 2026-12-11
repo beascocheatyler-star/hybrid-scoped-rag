@@ -50,6 +50,10 @@
 #                  the answer, search Wikipedia / DuckDuckGo (no key, only the
 #                  question is sent) and label it "From the web, not your sources".
 #                  --web turns it back on. Or set WEB_FALLBACK=off in .env.
+#   --no-assistant only answer questions about your files (default: general
+#                  questions, math and code requests get answered too)
+#   RECOMMENDED:   add --ai. Then a local model (Ollama) chats like a normal
+#                  assistant and can write and run code for you.
 #   --no-check     skip the temporary-server self-test (health check + ingest)
 #   --port N       port to serve on (default 8000, or $PORT)
 #   --host H       bind address (default 127.0.0.1 = this Mac only, or $HOST)
@@ -103,6 +107,7 @@ DO_CHECK=1
 ASSUME_YES=0
 MEANING=""     # "", "on" or "off" (empty = keep the previous choice; default off)
 WEB_FB="${WEB_FALLBACK:-on}"  # on/off: look it up online when your sources lack the answer
+ASSIST="${ASSISTANT_MODE:-on}"  # on/off: answer general questions too (not only your files)
 
 # The optional neural meaning model, pinned to one revision with checksums.
 MM_REPO="Xenova/paraphrase-multilingual-MiniLM-L12-v2"
@@ -152,6 +157,7 @@ while [ $# -gt 0 ]; do
     --no-start)  DO_START=0 ;;
     --no-sample) DO_SAMPLE=0 ;;
     --no-web)    WEB_FB=off ;;
+    --no-assistant) ASSIST=off ;;
     --web)       WEB_FB=on ;;
     --no-check)  DO_CHECK=0 ;;
     --port)      [ $# -ge 2 ] || die "--port needs a number"; PORT="$2"; shift ;;
@@ -729,6 +735,14 @@ STT_PROVIDER=faster-whisper
 # reply "From the web, not your sources". off = never go online. Optional:
 # SEARXNG_URL=http://127.0.0.1:8888 to use your own SearxNG instead.
 WEB_FALLBACK=$WEB_FB
+# Assistant mode: questions that are not about your files get a general answer
+# (the local AI with --ai, otherwise web facts), labelled as such. With --ai the
+# AI can use tools: calculator, web search, search your files, and run Python
+# in a sandbox (temp folder, 10 s limit, no network) - code and output are shown.
+ASSISTANT_MODE=$ASSIST
+AGENT_TOOLS=on
+SANDBOX_NETWORK=off
+RUN_TIMEOUT=10
 
 # --- retrieval: fully local (app/config.py; app/core/embedding.py) -----------
 # 'hashing' = built-in embedder: no download, no network. 'onnx' = the neural
@@ -797,7 +811,7 @@ export EMBEDDING_BACKEND=$EMB_BACKEND EMBEDDING_MODEL_DIR="$MM_DIR" EMBEDDING_DI
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSION=true
 export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=$RERANK RERANKER_MODEL_DIR="$RR_DIR"
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
-export WEB_FALLBACK=$WEB_FB
+export WEB_FALLBACK=$WEB_FB ASSISTANT_MODE=$ASSIST AGENT_TOOLS=on SANDBOX_NETWORK=off RUN_TIMEOUT=10
 export DATA_DIR="$DATA_DIR_PATH"
 echo "Hybrid Scoped RAG (local mode, answers: $LLM_PROV) -> http://\$HOST:\$PORT   (Ctrl-C to stop)"
 exec "$VPY" -m uvicorn app.main:app --host "\$HOST" --port "\$PORT"
@@ -814,7 +828,7 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 SEMANTIC_WEIGHT=1.0 QUERY_EXPANSI
 export QUERY_REWRITE=heuristic MULTI_QUERY=false RERANKER=$RERANK RERANKER_MODEL_DIR="$RR_DIR"
 export SOURCE_GUIDES=true SINGLE_USER_MODE=true STRICT_SCOPE=true
 # The self-test stays offline and deterministic.
-export WEB_FALLBACK=off
+export WEB_FALLBACK=off ASSISTANT_MODE=off
 export DATA_DIR="$DATA_DIR_PATH"
 
 # ----------------------------- 6. port + helpers -----------------------------
@@ -1088,6 +1102,12 @@ cat <<EOF
  Not included (they need AI models): audio/video overviews, OCR of scanned
    PDFs/images and audio transcription.
  Branch in use: $(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "$BRANCH")
+
+ Try these in the chat box (http://$CHECK_HOST:$PORT/):
+   1. Drag a PDF onto the chat, then ask: "help me with problem 6.5"
+   2. "What's the capital of France?"   (general questions work too)
+   3. "Write Python that simulates 1000 coin flips and run it"$( [ "$LLM_PROV" = "ollama" ] || printf '   (needs --ai)' )
+$( [ "$LLM_PROV" = "ollama" ] && printf ' AI: on (%s). The chip at the top of the page shows it.' "$OLLAMA_MODEL" || printf ' AI: off. Recommended: re-run with --ai for a local AI that chats and writes code.' )
 =============================================================================
 
 EOF

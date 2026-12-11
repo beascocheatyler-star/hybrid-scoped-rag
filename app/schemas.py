@@ -201,6 +201,11 @@ class StatusResponse(BaseModel):
     relevance_floor: float
     retrieval: RetrievalInfo
     facets: Dict[str, Dict[str, int]] = Field(default_factory=dict)
+    # For the UI's status chip: is a local AI model answering right now?
+    ai_on: bool = False
+    ai_model: str = ""
+    assistant_mode: bool = False
+    web_fallback: bool = False
 
 
 class ErrorResponse(BaseModel):

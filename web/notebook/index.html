@@ -17,8 +17,23 @@
     <nav class="topbar-nav" aria-label="Notebook">
       <span id="nb-title" class="nb-title"></span>
     </nav>
+    <span id="ai-chip" class="ai-chip" role="status" title="Is the local AI model answering?">AI: checking…</span>
+    <button id="howto-btn" class="topbar-link howto-btn" type="button" aria-expanded="false" aria-controls="howto">How to use</button>
     <a class="topbar-link" href="/classic" title="The original single-corpus UI">Classic UI</a>
   </header>
+  <aside id="howto" class="howto" aria-label="How to use" hidden>
+    <h2>How to use</h2>
+    <ol>
+      <li><strong>Add your files</strong>: drag PDFs, notes or slides onto the chat, or use <em>Sources → + Add</em>.</li>
+      <li><strong>Just ask</strong> in the chat box. Questions about your files are answered from them, with numbered citations you can click.
+        Ask for a part of a book directly: <em>"help me with problem 6.5"</em>, <em>"explain section 4.2"</em>, <em>"what's on page 88?"</em></li>
+      <li><strong>Anything else</strong> (<em>"what's the capital of France?"</em>, <em>"what's 12*7?"</em>) gets a general answer, labelled so you know it's not from your files.</li>
+      <li><strong>Code and tasks</strong>: <em>"write python that ... and run it"</em>. With the AI on, it writes the code, runs it on your Mac in a sandbox, and shows the code and output.</li>
+      <li><strong>Study tools</strong>: <em>Studio</em> makes quizzes, flashcards, reports and mind maps from your sources.</li>
+    </ol>
+    <p><strong>Turning the AI on:</strong> in Terminal, <code>cd ~/hybrid-scoped-rag &amp;&amp; bash scripts/hsr-local-setup.sh --ai</code>.
+      That installs Ollama and a model that runs on your Mac (nothing goes to an AI company). The chip at the top says <em>AI: on</em> when it's working.</p>
+  </aside>
 
   <main id="main" tabindex="-1">
     <!-- Home: notebook grid -->
@@ -60,9 +75,11 @@
           </div>
           <div id="overview" class="overview" aria-live="polite"></div>
           <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+          <div id="examples" class="examples" aria-label="Try asking"></div>
+          <p id="drop-hint" class="drop-hint" hidden>Drop files to add them to your sources</p>
           <form id="composer" class="composer" autocomplete="off">
-            <label class="sr-only" for="input">Ask about your sources</label>
-            <textarea id="input" rows="1" placeholder="Ask about your sources…" required></textarea>
+            <label class="sr-only" for="input">Ask anything, or ask about your files</label>
+            <textarea id="input" rows="1" placeholder="Ask anything, or ask about your files…" required></textarea>
             <button id="send" class="btn primary" type="submit">Send</button>
             <button id="stop" class="btn" type="button" hidden>Stop</button>
           </form>

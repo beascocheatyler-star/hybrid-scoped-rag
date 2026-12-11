@@ -27,6 +27,29 @@ pytest                            # 670+ tests, all offline
 python run.py                     # notebook UI at http://localhost:8000 (classic UI at /classic)
 ```
 
+### How to use (the short version)
+
+1. **Set it up with the AI on (recommended):** in Terminal,
+   `cd ~/hybrid-scoped-rag && bash scripts/hsr-local-setup.sh --ai`
+   (first time: use the curl one-liner below and add `--ai` at the end). It
+   installs Ollama and a model that runs on your Mac, sized for its memory
+   (qwen2.5 7B on 32 GB). Nothing goes to an AI company.
+2. **Open http://127.0.0.1:8000/**, open a notebook, and **drag your files onto the chat**.
+3. **Just ask.** One chat box does everything:
+   - about your files: answered from them with clickable citations, e.g.
+     *"help me with problem 6.5"*, *"explain section 4.2"*, *"what's on page 88?"*;
+   - anything else: *"what's the capital of France?"* gets a direct answer,
+     labelled *General answer* or *From the web, not your sources*, with links;
+   - code and tasks: *"write Python that simulates 1000 coin flips and run it"*.
+     With the AI on, it writes the code, runs it in a sandbox on your Mac (temp
+     folder, 10-second limit, networking blocked) and shows you the code and the output.
+4. The chip at the top says **AI: on (model)** or **AI: off — run setup with --ai**.
+   *How to use* next to it opens these steps in the app.
+
+Switches in `.env`: `ASSISTANT_MODE` (general answers; `--no-assistant` turns it
+off), `WEB_FALLBACK` (web lookups; `--no-web`), `AGENT_TOOLS`, `SANDBOX_NETWORK`,
+`RUN_TIMEOUT`, `SEARXNG_URL`.
+
 ### Run fully local on a Mac (one command)
 
 [`scripts/hsr-local-setup.sh`](scripts/hsr-local-setup.sh) checks for Python

@@ -1,5 +1,17 @@
 # Hybrid Scoped RAG
 
+### Run the standalone Rust app
+
+```sh
+cargo run --release --locked -- --serve
+```
+
+Open [127.0.0.1:8080](http://127.0.0.1:8080). Choose sources, ask a question, and open a citation to see the exact passage. The Rust binary includes a sample syllabus and returns policy. It also reads UTF-8 files or a JSON corpus.
+
+For the full Python notebook, the same Rust ranking engine is available with `HSR_RANKER=rust` after building the extension. See the [Rust guide, measured results and review findings](docs/rust.md).
+
+### Notebook and Python API
+
 A retrieval-augmented chatbot with two properties most RAG demos skip:
 
 1. **Hybrid retrieval.** BM25 and dense vectors run in parallel and their

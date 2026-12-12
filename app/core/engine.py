@@ -258,29 +258,14 @@ class ChatEngine:
                 reason="Empty question.",
             )
 
-        if scope is None and doc_ids is not None:
-            scope = ScopeFilter.parse(doc_ids=doc_ids)
+        scope = ScopeFilter.intersect(scope, doc_ids)
 
         plan = self.plan(question, history or [], scope)
         result, matched = plan.result, plan.matched
 
         # Layer 1: deterministic refusal, no LLM call, no cost.
         if not result.allows_llm:
-            return Answer(
-                text=refusal_message(
-                    result,
-                    assistant_name=persona.name,
-                    topic=persona.topic,
-                    document_names=[d.name for d in self.store.list_documents()],
-                ),
-                in_scope=False,
-                decision=result.decision,
-                best_score=result.best_score,
-                reason=result.reason,
-                dense_score=result.dense_score,
-                scope_description=result.scope_description,
-                documents_in_scope=matched,
-            )
+            return self._refusal(result, persona, matched)
 
         # Layer 2: grounded generation. Context selection (multi-query,
         # reranking, long-context) happens only now, after the gate.
@@ -334,7 +319,20 @@ class ChatEngine:
 
     # --- built-in local engine -------------------------------------------
 
-    def _suggestions(self) -> List[str]:
+    def _visible_names(self, result: ScopeResult) -> List[str]:
+        scope = result.scope_filter
+        return [d.name for d in self.store.list_documents()
+                if scope is None or scope.matches(d.doc_id, d.metadata)]
+
+    def _refusal(self, result: ScopeResult, persona: Persona, matched: int) -> Answer:
+        return Answer(
+            text=refusal_message(result, persona.name, persona.topic, self._visible_names(result)),
+            in_scope=False, decision=result.decision, best_score=result.best_score,
+            reason=result.reason, dense_score=result.dense_score,
+            scope_description=result.scope_description, documents_in_scope=matched,
+        )
+
+    def _suggestions(self, scope: Optional[ScopeFilter] = None) -> List[str]:
         """A few questions from the extractive source guides, if any."""
         out: List[str] = []
         lister = getattr(self.store, "list_sources", None)
@@ -342,6 +340,8 @@ class ChatEngine:
             return out
         try:
             for src in lister():
+                if scope is not None and not scope.matches(src.id, src.metadata):
+                    continue
                 for q in ((getattr(src, "guide", None) or {}).get("questions") or [])[:1]:
                     if q and q not in out:
                         out.append(str(q))
@@ -378,11 +378,11 @@ class ChatEngine:
     def _local_answer(self, llm: LocalLLM, question: str, persona: Persona,
                       scope: ScopeResult, matched: int, retrieval_query: str = "") -> Answer:
         """Answer with the built-in engine: no model, no network."""
-        docs = [d.name for d in self.store.list_documents()]
+        docs = self._visible_names(scope)
         if scope.decision in (ScopeDecision.SMALL_TALK, ScopeDecision.META):
             fn = small_talk_reply if scope.decision == ScopeDecision.SMALL_TALK else meta_reply
             return Answer(
-                text=fn(question, persona.name, persona.topic, docs, self._suggestions()),
+                text=fn(question, persona.name, persona.topic, docs, self._suggestions(scope.scope_filter)),
                 in_scope=True, decision=scope.decision, best_score=scope.best_score,
                 reason=scope.reason, model=LOCAL_MODEL_NAME, documents_in_scope=matched,
                 scope_description=scope.scope_description, usage={"input_tokens": 0, "output_tokens": 0})
@@ -413,7 +413,7 @@ class ChatEngine:
                 history: List[Dict[str, str]]):
         system_prompt = build_system_prompt(
             persona=persona,
-            document_names=[d.name for d in self.store.list_documents()],
+            document_names=self._visible_names(scope),
             strict_scope=self.settings.strict_scope,
             scope_description=scope.scope_description,
         )
@@ -534,19 +534,17 @@ class ChatEngine:
             return
         plan = self.plan(question, history, scope)
         result, matched = plan.result, plan.matched
+        declined = None if result.allows_llm else self._refusal(result, persona, matched)
         yield "decision", {
             "decision": result.decision, "reason": result.reason, "allowed": result.allows_llm,
             "relevance": round(result.best_score, 4), "coverage": round(result.coverage, 4),
             "dense_score": round(result.dense_score, 4), "rescued_by_dense": result.rescued_by_dense,
             "rescued_by_expansion": result.rescued_by_expansion,
             "documents_in_scope": matched, "scope_description": result.scope_description,
-            "refusal": None if result.allows_llm else refusal_message(
-                result, assistant_name=persona.name, topic=persona.topic,
-                document_names=[d.name for d in self.store.list_documents()]),
+            "refusal": declined.text if declined else None,
         }
-        if not result.allows_llm:
-            ans = self.answer(question, persona, history=history, scope=scope)
-            yield "done", {"answer_obj": ans}
+        if declined is not None:
+            yield "done", {"answer_obj": declined}
             return
         if plan.followup:
             yield "rewrite", {"query": plan.retrieval_query, "method": plan.rewrite}

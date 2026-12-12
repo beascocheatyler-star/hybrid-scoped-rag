@@ -168,6 +168,7 @@ class PresetRequest(BaseModel):
 
 
 class RetrievalInfo(BaseModel):
+    ranker: Literal["python", "rust"] = "python"
     embedding_backend: str
     embedding_dimensions: int
     rrf_k: int

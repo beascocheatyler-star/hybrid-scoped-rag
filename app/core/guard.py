@@ -172,6 +172,7 @@ class ScopeResult:
     # Set when query expansion (inflections + bundled synonyms) lifted it.
     rescued_by_expansion: bool = False
     scope_description: str = ""
+    scope_filter: Optional[ScopeFilter] = field(default=None, repr=False)
 
     @property
     def allows_llm(self) -> bool:
@@ -312,7 +313,7 @@ def classify(
         # the floor would make the bot answer things a lower floor refused.
         # The floor must stay monotonic: higher floor, never more answers.
         rescue_allowed = relevance_floor <= CONFIDENT_RELEVANCE
-        if hits and rescue_allowed and rescue_dense >= dense_rescue_floor:
+        if hits and rescue_allowed and dense_rescue_floor < 1.0 and rescue_dense >= dense_rescue_floor:
             return ScopeResult(
                 decision=ScopeDecision.BORDERLINE,
                 hits=hits,
@@ -326,11 +327,11 @@ def classify(
                     "dense similarity {:.3f} meets the rescue threshold of "
                     "{:.3f} — the wording differs from the source. Asking the "
                     "model to verify the context before answering.".format(
-                        best, relevance_floor, best_dense, dense_rescue_floor
+                        best, relevance_floor, rescue_dense, dense_rescue_floor
                     )
                 ),
             )
-        if hits and rescue_allowed and best_expanded >= expansion_rescue_floor:
+        if hits and rescue_allowed and expansion_rescue_floor < 1.0 and best_expanded >= expansion_rescue_floor:
             swaps = ", ".join("{}→{}".format(a, b) for a, b in hits[0].expansions)
             return ScopeResult(
                 decision=ScopeDecision.BORDERLINE,

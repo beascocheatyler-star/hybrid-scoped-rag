@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hybrid Scoped RAG · Local search</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111918;color:#edece3;font:16px/1.55 system-ui,sans-serif}
+main{width:min(850px,92%);margin:4vh auto 10vh}header,form,.row{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+header{border-bottom:1px solid #36443e;padding-bottom:1rem}header strong{letter-spacing:-.5px}
+small,.label,dt{font:12px/1.6 ui-monospace,monospace;letter-spacing:.04em;color:#8adebe}
+h1{font:normal clamp(34px,6vw,56px)/1.13 Georgia,serif;letter-spacing:-1px;margin:1em 0 .55em}
+fieldset{padding:0;border:0;margin:0;display:flex;flex-wrap:wrap;gap:8px;min-width:0}legend{margin:0 0 .7rem}
+label,details,button,input[type=text]{background:#1a2724;border:1px solid #455751;border-radius:9px;color:inherit}
+label{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere;font-size:14px;max-width:100%}input{accent-color:#8adebe}
+button,input[type=text]{font:inherit;padding:13px 17px}input[type=text]{flex:1;min-width:0;width:100%;background:#0c1413}
+input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #eab969;outline-offset:3px}
+form{margin:18px 0 14px;gap:10px}button{cursor:pointer;background:#8adebe;color:#10241d;border:none;font-weight:650}
+button:disabled{opacity:.6}.muted,p,summary{color:#adbdb5;font-size:14px}#status{min-height:1.6em}
+article{margin-top:2rem;border-top:1px solid #36443e;padding-top:1.4rem}
+blockquote.rowquote{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem}blockquote.rowquote span:last-child{color:#8adebe}blockquote{margin:14px 0 10px;white-space:pre-wrap;font:23px/1.45 Georgia,serif;overflow-wrap:anywhere}
+#source{color:#eab969;overflow-wrap:anywhere}h2{font-size:17px;margin:2.4rem 0 12px}details{padding:13px 16px;margin-top:8px}
+summary{cursor:pointer;overflow-wrap:anywhere;color:#e6eae1}pre{font:14px/1.6 system-ui;white-space:pre-wrap;overflow-wrap:anywhere;color:#c3d3ca}
+mark{background:#544027;color:#ffe0ae}#decision{text-transform:uppercase}footer{margin-top:34px;border-top:1px solid #36443e;padding-top:16px}
+@media(max-width:500px){form{flex-wrap:wrap}button{width:100%}form input[type=text]{flex-basis:100%}label{width:100%}header small{font-size:11px}}
+</style>
+</head>
+<body><main>
+<header><strong>Hybrid Scoped RAG</strong><small>● Rust · Local</small></header>
+<h1>Ask your sources</h1>
+<fieldset id="docs"><legend class="label">INCLUDE IN SEARCH</legend></fieldset>
+<form><input type="text" id="question" aria-label="Question" maxlength="4096" placeholder="Ask a question about the selected documents" required><button disabled>Ask <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M2 8h12m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></button></form>
+<div class="muted" id="status" role="status">Loading documents…</div>
+<article hidden><div class="row"><span class="label" id="decision"></span><small id="score"></small></div>
+<blockquote></blockquote><small id="source"></small>
+<h2>Retrieved passages</h2><div id="hits"></div></article>
+<footer class="muted">Answers quote the selected documents. Open a passage to check the context. Each question runs independently.</footer>
+</main>
+<script>
+const el=s=>document.querySelector(s), node=(name,text)=>{const e=document.createElement(name);e.textContent=text;return e};
+const statusLine=el('#status'),button=el('button'),docs=el('#docs');
+let revision=0;
+function reset(){revision++;el('article').hidden=true;
+ const n=docs.querySelectorAll(':checked').length;
+ statusLine.textContent=n?n+' source'+(n===1?'':'s')+' selected':'Choose at least one source.';
+ button.disabled=!n;
+}
+docs.onchange=reset;
+el('#question').oninput=reset;
+fetch('/api/documents').then(r=>r.json()).then(list=>{
+ for(const doc of list){
+  const l=node('label',''),c=node('input','');c.type='checkbox';c.checked=true;c.value=doc.id;
+  l.append(c,' '+doc.name);docs.append(l);
+ }reset();
+}).catch(()=>{statusLine.textContent='Could not load documents.'});
+el('form').onsubmit=async e=>{
+ e.preventDefault();
+ const rev=++revision,question=el('#question').value.trim();
+ if(!question){statusLine.textContent='Enter a question.';return}
+ const doc_ids=Array.from(docs.querySelectorAll(':checked'),c=>c.value);
+ button.disabled=true;statusLine.textContent='Searching…';el('article').hidden=true;
+ try{
+  const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question,doc_ids})});
+  if(!r.ok)throw Error('Could not process that question.');
+  const a=await r.json();if(rev!==revision)return;
+  statusLine.textContent=a.hits.length+' passages retrieved';
+  el('#decision').textContent=a.decision.replaceAll('_',' ');el('#score').textContent='Lexical relevance '+a.relevance.toFixed(3);
+  const c=a.citations[0];
+  const answer=el('blockquote'),row=c&&c.quote.startsWith('|')&&c.quote.endsWith('|');
+  answer.classList.toggle('rowquote',Boolean(row));
+  if(row){answer.replaceChildren(...c.quote.slice(1,-1).split('|').map(t=>node('span',t.trim())))}
+  else{answer.textContent=c?c.quote.replaceAll('**','').replace(/^- /,'').replace(/\s+/g,' '):a.answer}
+  el('#source').textContent=c?'[1] '+c.doc_name+' · characters '+c.start_char+'–'+c.end_char:'';
+  const list=el('#hits');list.replaceChildren();
+  for(const [i,h] of a.hits.entries()){
+   const item=node('details',''),pre=node('pre','');
+   const cited=c&&h.doc_id===c.doc_id&&h.start_char<=c.start_char&&h.end_char>=c.end_char;
+   if(cited){const t=Array.from(h.text),a=c.start_char-h.start_char,b=c.end_char-h.start_char;
+    pre.append(t.slice(0,a).join(''),node('mark',t.slice(a,b).join('')),t.slice(b).join(''));
+   }else{pre.textContent=h.text}
+   item.append(node('summary',(i+1)+'  '+h.doc_name+(cited?' · cited':'')),node('small','BM25 rank '+(h.lexical_rank||'—')+' · Dense rank '+(h.dense_rank||'—')+' · RRF '+h.score.toFixed(5)),pre);
+   list.append(item);
+  }
+  el('h2').hidden=!a.hits.length;el('article').hidden=false;
+ }catch(error){if(rev===revision)statusLine.textContent=error.message}
+ finally{if(rev===revision)button.disabled=false}
+};
+</script></body></html>

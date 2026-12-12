@@ -161,6 +161,18 @@ class ScopeFilter:
                 parts.append("no documents selected")
         return " and ".join(parts) if parts else "the whole knowledge base"
 
+    @staticmethod
+    def intersect(scope: Optional["ScopeFilter"], doc_ids: Optional[Sequence[str]]) -> Optional["ScopeFilter"]:
+        """Apply the legacy document selection in addition to any existing filter."""
+        if doc_ids is None:
+            return scope
+        allowed = set(doc_ids)
+        if scope is None:
+            return ScopeFilter(doc_ids=allowed)
+        if scope.doc_ids is not None:
+            allowed.intersection_update(scope.doc_ids)
+        return ScopeFilter(conditions=list(scope.conditions), doc_ids=allowed)
+
     @classmethod
     def parse(
         cls,
@@ -183,7 +195,7 @@ class ScopeFilter:
         """
         conditions: List[Condition] = []
 
-        if raw:
+        if raw is not None:
             if not isinstance(raw, Mapping):
                 raise InvalidFilterError("filter must be an object of key/value pairs")
             for key, spec in raw.items():

@@ -121,6 +121,7 @@ def plan_query(
                        dense_rescue_floor=dense_rescue_floor,
                        expansion_rescue_floor=expansion_rescue_floor,
                        dense_rescue_top_n=dense_rescue_top_n)
+        res.scope_filter = scope
         return hits, res
 
     raw_hits, raw = gate(question)

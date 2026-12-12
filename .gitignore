@@ -25,3 +25,8 @@ Thumbs.db
 
 # Local meaning model (scripts/hsr-local-setup.sh --meaning-model)
 models/
+
+# Rust build output
+/target/
+*.so
+*.pyd

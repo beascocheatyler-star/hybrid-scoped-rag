@@ -142,26 +142,25 @@ class ChunkSpan:
 
 
 def chunk_spans(text: str, chunk_size: int = 1200, overlap: int = 200) -> List[ChunkSpan]:
-    pieces = chunk_text(text, chunk_size, overlap)
+    if overlap < 0:
+        raise ValueError("overlap must not be negative")
+    # Account for each source character exactly once. Searching from the
+    # previous start anchors repeated paragraphs to the wrong occurrence.
+    pieces = chunk_text(text, chunk_size, 0)
     if not pieces:
         return []
-    # Source with whitespace removed, plus a map back to original offsets.
+    if overlap >= chunk_size:
+        overlap = chunk_size // 4
     offsets = [i for i, ch in enumerate(text) if not ch.isspace()]
-    dense = "".join(text[i] for i in offsets)
     spans: List[ChunkSpan] = []
-    cursor = 0
+    cursor = tail = 0
     for piece in pieces:
-        needle = "".join(piece.split())
-        if not needle:
+        count = sum(not ch.isspace() for ch in piece)
+        if not count:
             continue
-        pos = dense.find(needle, cursor)
-        if pos < 0:  # should not happen; fall back to a global search
-            pos = dense.find(needle)
-        if pos < 0:
-            raise ValueError("chunk could not be anchored in the source text")
-        start, end = offsets[pos], offsets[pos + len(needle) - 1] + 1
+        start = offsets[cursor - tail]
+        cursor += count
+        end = offsets[cursor - 1] + 1
         spans.append(ChunkSpan(start, end, text[start:end]))
-        # The next chunk starts at or after this one (overlap goes backwards
-        # into this chunk, never before its start).
-        cursor = pos + 1
+        tail = sum(not ch.isspace() for ch in piece[-overlap:]) if overlap else 0
     return spans

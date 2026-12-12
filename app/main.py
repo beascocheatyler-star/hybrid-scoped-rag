@@ -140,6 +140,7 @@ def status() -> StatusResponse:
         strict_scope=settings.strict_scope,
         relevance_floor=settings.relevance_floor,
         retrieval=RetrievalInfo(
+            ranker=store.index.ranker,
             embedding_backend=embedder.name,
             embedding_dimensions=embedder.dimensions,
             rrf_k=settings.rrf_k,

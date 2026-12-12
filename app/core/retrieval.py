@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import threading
 import unicodedata
@@ -236,6 +237,14 @@ class HybridIndex:
         self._chunks: List[Chunk] = []
         self._matrix = None
         self._row_of: Dict[int, int] = {}
+        self._native = None
+        self._ranker = os.environ.get("HSR_RANKER", "python").strip().lower()
+        if self._ranker not in {"rust", "python"}:
+            raise ValueError("HSR_RANKER must be python or rust")
+        if self._ranker == "rust":
+            # Explicit opt-in. Never silently benchmark a Python fallback.
+            from hsr_native import NativeIndex
+            self._native_type = NativeIndex
         # Inverted index: term -> chunks containing it. BM25 and coverage then
         # touch only chunks that share a term with the query, instead of
         # scanning the whole notebook (identical results, sublinear cost).
@@ -266,6 +275,10 @@ class HybridIndex:
         self._stem_map: Optional[Dict[str, List[str]]] = None
 
     # --- introspection -------------------------------------------------
+
+    @property
+    def ranker(self) -> str:
+        return self._ranker
 
     def __len__(self) -> int:
         return len(self._chunks)
@@ -311,11 +324,15 @@ class HybridIndex:
         missing = [c for c in chunks if c.embedding is None]
         if missing:
             vectors = self.embedder.embed_batch([c.text for c in missing])
+            if len(vectors) != len(missing):
+                raise ValueError("embed_batch must return one vector per chunk")
             for chunk, vector in zip(missing, vectors):
                 chunk.embedding = vector
 
         with self._lock:
             self._matrix = None
+            self._native = None
+            self._row_of.clear()
             self._sem_matrix = None
             self._stem_map = None
             if self._sem is not None:
@@ -344,6 +361,8 @@ class HybridIndex:
         """Drop every chunk belonging to ``doc_id``. Returns the number removed."""
         with self._lock:
             self._matrix = None
+            self._native = None
+            self._row_of.clear()
             self._sem_matrix = None
             self._stem_map = None
             self._sem_retrain = True
@@ -353,6 +372,7 @@ class HybridIndex:
                 if chunk.doc_id == doc_id:
                     removed += 1
                     self._seq.pop(id(chunk), None)
+                    self._sem_vecs.pop(id(chunk), None)
                     self._total_length -= chunk.length
                     for term in chunk.term_freqs:
                         self._doc_freqs[term] -= 1
@@ -384,11 +404,14 @@ class HybridIndex:
     def clear(self) -> None:
         with self._lock:
             self._matrix = None
+            self._native = None
+            self._row_of.clear()
             self._sem, self._sem_vecs, self._sem_matrix = None, {}, None
             self._stem_map = None
             self._sem_retrain = True
             self._postings = {}
             self._seq = {}
+            self._next_seq = 0
             self._chunks = []
             self._doc_freqs = Counter()
             self._total_length = 0
@@ -551,7 +574,7 @@ class HybridIndex:
     ) -> Tuple[List[Tuple[float, Chunk]], float]:
         """BM25 over the candidate set. Returns (sorted hits, max possible score)."""
         avg_len = self._total_length / n_docs if n_docs else 0.0
-        idfs = {t: self._idf(t, n_docs) for t in set(query_terms)}
+        idfs = {t: self._idf(t, n_docs) for t in query_terms}
 
         # The maximum score this query could achieve against a perfectly
         # matching chunk, used to calibrate into a comparable 0..1 range.
@@ -665,7 +688,7 @@ class HybridIndex:
 
         # BM25
         avg_len = self._total_length / n_docs if n_docs else 0.0
-        idfs = {t: self._idf(t, n_docs) for t in set(query_terms)}
+        idfs = {t: self._idf(t, n_docs) for t in query_terms}
         max_possible = sum(idfs.values()) * (_K1 + 1)
         scores = _np.zeros(n, dtype=_np.float64)
         for term in query_terms:
@@ -682,7 +705,8 @@ class HybridIndex:
         if mask is not None:
             ok &= mask
         rows = _np.nonzero(ok)[0]
-        order = rows[_np.argsort(-scores[rows], kind="stable")][:depth]
+        # Retain raw BM25 evidence even for dense hits below lexical depth.
+        order = rows[_np.argsort(-scores[rows], kind="stable")]
         lexical = [(float(scores[i]), chunks[i]) for i in order]
 
         # Dense
@@ -695,11 +719,8 @@ class HybridIndex:
                 if mask is not None:
                     ok &= mask
                 rows = _np.nonzero(ok)[0]
-                if rows.size > depth:
-                    part = rows[_np.argpartition(-sims[rows], depth)[:depth]]
-                else:
-                    part = rows
-                part = part[_np.lexsort((part, -sims[part]))]
+                # A partition may discard earlier tied rows at the cutoff.
+                part = rows[_np.argsort(-sims[rows], kind="stable")[:depth]]
                 dense = [(float(sims[i]), chunks[i]) for i in part]
         return lexical, max_possible, dense
 
@@ -711,6 +732,31 @@ class HybridIndex:
             if scope is None or scope.is_empty:
                 return bool(posting)
             return any(scope.matches(c.doc_id, c.metadata) for c in posting)
+
+    def _rust_search(self, query, original, terms, subs, candidates, depth, top_k):
+        """Called under the index lock. Snapshot vectors once per mutation."""
+        if self._native is None:
+            self._native = self._native_type([
+                (dict(c.term_freqs), c.length, c.embedding if c.embedding is not None else [])
+                for c in self._chunks
+            ])
+            self._row_of = {id(c): i for i, c in enumerate(self._chunks)}
+        rows = [self._row_of[id(c)] for c in candidates]
+        meaning = [(self._row_of[id(c)], score)
+                   for score, c in self._semantic_ranking(query, candidates, depth)]
+        vector = self.embedder.embed_query(query) if self.dense_weight > 0 else []
+        ranked = self._native.rank(
+            rows, original, terms, vector, meaning,
+            [self.lexical_weight, self.dense_weight, self.semantic_weight],
+            (self.rrf_k, depth, top_k),
+        )
+        return [SearchHit(
+            chunk=self._chunks[h.row], score=h.score, normalized=h.normalized,
+            coverage=h.coverage, dense_score=h.dense_score, lexical_rank=h.lexical_rank,
+            dense_rank=h.dense_rank, semantic_score=h.semantic_score,
+            semantic_rank=h.semantic_rank, expansions=tuple(subs),
+            expanded_relevance=h.expanded_relevance,
+        ) for h in ranked]
 
     # --- query ---------------------------------------------------------
 
@@ -727,7 +773,11 @@ class HybridIndex:
         ``scope`` is applied *before* scoring, so the filter constrains what can
         be retrieved rather than trimming what already was.
         """
-        query_terms = tokenize(query)
+        if top_k <= 0 or (candidate_k is not None and candidate_k <= 0):
+            return []
+        # The BM25 ceiling counts each term once. Repetition must not raise
+        # the gate score, including synonyms that expand to the same term.
+        query_terms = list(dict.fromkeys(tokenize(query)))
         if not query_terms:
             return []
 
@@ -742,9 +792,7 @@ class HybridIndex:
             if not self._chunks:
                 return []
 
-            effective_scope = scope
-            if effective_scope is None and doc_ids is not None:
-                effective_scope = ScopeFilter.parse(doc_ids=doc_ids)
+            effective_scope = ScopeFilter.intersect(scope, doc_ids)
 
             if effective_scope is None or effective_scope.is_empty:
                 candidates: List[Chunk] = list(self._chunks)
@@ -770,6 +818,11 @@ class HybridIndex:
             n_docs = len(self._chunks)
             original_terms = query_terms
             query_terms, subs = self.expand_terms(query_terms)
+            query_terms = list(dict.fromkeys(query_terms))
+
+            if self._ranker == "rust":
+                return self._rust_search(query, original_terms, query_terms, subs,
+                                         candidates, depth, top_k)
 
             if _np is not None and len(candidates) >= _NUMPY_MIN:
                 lexical, max_possible, dense = self._vector_rankings(
@@ -793,12 +846,23 @@ class HybridIndex:
 
             semantic = self._semantic_ranking(query, candidates, depth)
             fused = self._fuse(lexical[:depth], dense[:depth], semantic)
+            # Expansion can demote the best original match below *every*
+            # channel's cutoff. Restore it with its actual lexical rank.
+            if subs and self.lexical_weight > 0 and gate_lexical:
+                anchor = gate_lexical[0][1]
+                if not any(e.chunk is anchor for e in fused):
+                    for rank, (score, chunk) in enumerate(lexical, 1):
+                        if chunk is anchor:
+                            fused.append(_FusedEntry(
+                                chunk=anchor, lexical_score=score, lexical_rank=rank,
+                                rrf=self.lexical_weight / (self.rrf_k + rank)))
+                            break
             top = fused[:top_k]
             # Lexical anchor: the best BM25 chunk always makes the cut. RRF
             # can rank it below top_k when the dense list disagrees, and then
             # the scope gate (which reads lexical evidence) never saw the
             # strongest keyword match and the answer lacked it.
-            if top and gate_lexical and gate_lexical[0][0] > 0:
+            if self.lexical_weight > 0 and top and gate_lexical and gate_lexical[0][0] > 0:
                 anchor = gate_lexical[0][1]
                 if all(e.chunk is not anchor for e in top):
                     for e in fused[top_k:]:
@@ -843,7 +907,7 @@ class HybridIndex:
         """Reciprocal Rank Fusion over the ranked lists."""
         entries: Dict[str, _FusedEntry] = {}
 
-        for rank, (score, chunk) in enumerate(lexical, start=1):
+        for rank, (score, chunk) in enumerate(lexical if self.lexical_weight > 0 else (), start=1):
             entry = entries.setdefault(chunk.chunk_id, _FusedEntry(chunk=chunk))
             entry.lexical_rank = rank
             entry.lexical_score = score
